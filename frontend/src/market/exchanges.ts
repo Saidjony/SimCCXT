@@ -25,6 +25,10 @@ const REQUEST_BUDGET_PER_MINUTE = 2000;
  *  `market/his`; its history endpoint stops ~24 h before now. */
 const BINGX_HISTORY_CUTOFF_MS = 24 * 3_600_000;
 
+/** Some BingX pairs are delisted from spot while the USDT-M perpetual still
+ *  trades (IDOL/USDT). The terminal falls back to the swap market for those. */
+type BingxMarket = "spot" | "swap";
+
 export interface SeriesRequest {
   exchange: ExchangeId;
   /** `BTC/USDT` — the terminal's unified form. */
@@ -40,7 +44,14 @@ function venueSymbol(symbol: string): { base: string; quote: string; pair: strin
 }
 
 /** One page of klines for a venue: normalized, ascending, deduped. */
-function klineUrl(exchange: ExchangeId, symbol: string, startMs: number, endMs: number, limit: number): string {
+function klineUrl(
+  exchange: ExchangeId,
+  symbol: string,
+  startMs: number,
+  endMs: number,
+  limit: number,
+  bingxMarket: BingxMarket = "spot",
+): string {
   const { base, quote, pair } = venueSymbol(symbol);
   switch (exchange) {
     case "binance":
@@ -59,10 +70,18 @@ function klineUrl(exchange: ExchangeId, symbol: string, startMs: number, endMs: 
         + `?instId=${instId}&bar=5m&limit=${Math.min(limit, 100)}&after=${endMs}`;
     }
     case "bingx": {
-      // BingX pairs use a hyphen. Recent bars live on `spot/v1`; anything older
-      // than ~24 h is only served by `market/his/v1`, which itself stops at
-      // that boundary. Picking per page keeps the download loop advancing.
+      // BingX pairs use a hyphen. Recent spot bars live on `spot/v1`;
+      // anything older than ~24 h is only served by `market/his/v1`, which
+      // itself stops at that boundary. Picking per page keeps the download
+      // loop advancing.
       const bingxPair = `${base}-${quote}`;
+      if (bingxMarket === "swap") {
+        // Delisted spot pairs may still have a perpetual. This endpoint
+        // returns the NEWEST `limit` bars inside the range (max 1440), so the
+        // caller pages backward.
+        return "https://open-api.bingx.com/openApi/swap/v3/quote/klines"
+          + `?symbol=${bingxPair}&interval=5m&startTime=${startMs}&endTime=${endMs}&limit=${Math.min(limit, 1440)}`;
+      }
       const history = startMs < Date.now() - BINGX_HISTORY_CUTOFF_MS;
       return history
         ? "https://open-api.bingx.com/openApi/market/his/v1/kline"
@@ -127,7 +146,14 @@ async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
  */
 export function proxyKlineUrl(
   base: string,
-  request: { exchange: ExchangeId; symbol: string; startMs: number; endMs: number; limit: number },
+  request: {
+    exchange: ExchangeId;
+    symbol: string;
+    startMs: number;
+    endMs: number;
+    limit: number;
+    market?: BingxMarket;
+  },
 ): string {
   const query = new URLSearchParams({
     exchange: request.exchange,
@@ -136,6 +162,7 @@ export function proxyKlineUrl(
     end_ms: String(request.endMs),
     limit: String(request.limit),
   });
+  if (request.market === "swap") query.set("market", "swap");
   return `${base.replace(/\/+$/, "")}/api/market/klines?${query.toString()}`;
 }
 
@@ -184,14 +211,27 @@ function parseOkxPage(body: unknown): Page {
 }
 
 function parseBingxPage(body: unknown): Page {
-  // Both BingX endpoints answer with `data: [[ts,o,h,l,c,v,...], ...]`.
+  // Spot answers with `data: [[ts,o,h,l,c,v,...], ...]`; the swap market
+  // answers with `data: [{time,open,high,low,close,volume}, ...]`.
   const data = (body as { data?: unknown }).data;
   if (!Array.isArray(data)) throw new Error("unexpected kline payload");
   const rows: CandleRow[] = [];
   let latestMs = 0;
   for (const entry of data) {
-    if (!Array.isArray(entry)) continue;
-    const candle = row(entry[0], entry[1], entry[2], entry[3], entry[4], entry[5]);
+    let candle: CandleRow | null = null;
+    if (Array.isArray(entry)) {
+      candle = row(entry[0], entry[1], entry[2], entry[3], entry[4], entry[5]);
+    } else if (entry && typeof entry === "object") {
+      const swap = entry as {
+        time?: unknown;
+        open?: unknown;
+        high?: unknown;
+        low?: unknown;
+        close?: unknown;
+        volume?: unknown;
+      };
+      candle = row(swap.time, swap.open, swap.high, swap.low, swap.close, swap.volume);
+    }
     if (!candle) continue;
     rows.push(candle);
     latestMs = Math.max(latestMs, candle[0]);
@@ -222,10 +262,33 @@ export class RateLimitedError extends Error {}
  * therefore sequential (never a burst), advances by the newest timestamp it
  * received, and stops on an empty or non-advancing page so a venue quirk can
  * never spin forever.
+ *
+ * BingX gets a second chance on its perpetual market: some pairs are delisted
+ * from spot while still trading as USDT-M (IDOL/USDT), and a chart of the
+ * perpetual is far more useful than "not found".
  */
 export async function downloadBars(
   request: SeriesRequest,
   onProgress?: (done: number, total: number) => void,
+): Promise<CandleRow[]> {
+  try {
+    return await downloadBarsFrom(request, onProgress, "spot");
+  } catch (error) {
+    const aborted = error instanceof DOMException && error.name === "AbortError";
+    if (request.exchange !== "bingx" || aborted || error instanceof RateLimitedError) {
+      throw error;
+    }
+    console.info(
+      `[market] bingx spot ${request.symbol} недоступен — пробую perpetual`,
+    );
+    return downloadBarsFrom(request, onProgress, "swap");
+  }
+}
+
+async function downloadBarsFrom(
+  request: SeriesRequest,
+  onProgress: ((done: number, total: number) => void) | undefined,
+  bingxMarket: BingxMarket,
 ): Promise<CandleRow[]> {
   const { exchange, symbol, startMs, endMs, signal } = request;
   if (!(startMs < endMs)) return [];
@@ -237,7 +300,7 @@ export async function downloadBars(
   /** One page, direct first and through our server when the venue is blocked. */
   const loadPage = async (pageStart: number, pageEnd: number, limit: number): Promise<unknown> => {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-    const url = klineUrl(exchange, symbol, pageStart, pageEnd, limit);
+    const url = klineUrl(exchange, symbol, pageStart, pageEnd, limit, bingxMarket);
     try {
       return await fetchJson(url, signal);
     } catch (error) {
@@ -256,6 +319,7 @@ export async function downloadBars(
         startMs: pageStart,
         endMs: pageEnd,
         limit,
+        market: bingxMarket,
       });
       try {
         const body = await fetchJson(proxied, signal);
@@ -291,7 +355,25 @@ export async function downloadBars(
     requests = 0;
   };
 
-  if (exchange === "okx") {
+  if (exchange === "bingx" && bingxMarket === "swap") {
+    // The swap endpoint ignores `startTime` for paging and returns the NEWEST
+    // `limit` bars inside the range, so walk backward from the window end
+    // (same idea as OKX) instead of jumping to the newest bar and stopping.
+    let pageEnd = endMs;
+    const limit = MAX_BARS_PER_REQUEST;
+    while (pageEnd > startMs) {
+      if (requests > 0 && requests > 200) break; // hard stop: >200k bars one call
+      const page = parsePage(exchange, await loadPage(startMs, pageEnd, limit));
+      requests += 1;
+      if (page.rows.length === 0) break;
+      collect(page, startMs, endMs);
+      const oldest = page.rows.reduce((min, candle) => Math.min(min, candle[0]), Infinity);
+      if (!Number.isFinite(oldest) || oldest >= pageEnd) break; // no progress
+      pageEnd = oldest - 1;
+      if (page.rows.length < limit) break; // reached the contract's oldest bar
+      await rollover();
+    }
+  } else if (exchange === "okx") {
     // OKX's history-candles pages BACKWARDS: `after=<ts>` returns the 100 bars
     // immediately older than `<ts>`. Walking forward with `after=start` returns
     // bars from before the window and then filtered them all out.
@@ -340,26 +422,58 @@ export async function downloadBars(
 /** Watchlist quote through our own server (see `downloadTicker`). */
 export function proxyTickerUrl(
   base: string,
-  request: { exchange: ExchangeId; symbol: string },
+  request: { exchange: ExchangeId; symbol: string; market?: BingxMarket },
 ): string {
   const query = new URLSearchParams({
     exchange: request.exchange,
     symbol: request.symbol,
   });
+  if (request.market === "swap") query.set("market", "swap");
   return `${base.replace(/\/+$/, "")}/api/market/ticker?${query.toString()}`;
+}
+
+/** One BingX quote, spot first and the perpetual for delisted spot pairs. */
+async function bingxTicker(market: BingxMarket, symbol: string): Promise<number | null> {
+  const { base, quote } = venueSymbol(symbol);
+  const pair = `${base}-${quote}`;
+  const url = market === "swap"
+    ? `https://open-api.bingx.com/openApi/swap/v2/quote/ticker?symbol=${pair}`
+    : `https://open-api.bingx.com/openApi/spot/v2/ticker/price?symbol=${pair}`;
+  let body: unknown;
+  try {
+    body = await fetchJson(url);
+  } catch {
+    // Quotes are cosmetic, so a blocked venue must not blank the watchlist:
+    // the server usually still sees it.
+    body = await fetchJson(proxyTickerUrl(apiUrl(), { exchange: "bingx", symbol, market }));
+  }
+  if (market === "swap") {
+    return number((body as { data?: { lastPrice?: unknown } }).data?.lastPrice);
+  }
+  const data = (body as { data?: Array<{ price?: unknown }> }).data;
+  return number(data?.[0]?.price);
 }
 
 /** Current public price per symbol (watchlist quotes). */
 export async function downloadTicker(exchange: ExchangeId, symbol: string): Promise<number | null> {
-  const { base, quote, pair } = venueSymbol(symbol);
-  const bingxPair = `${base}-${quote}`;
+  if (exchange === "bingx") {
+    // Spot first; a delisted spot pair may still trade as a perpetual.
+    for (const market of ["spot", "swap"] as const) {
+      try {
+        const last = await bingxTicker(market, symbol);
+        if (last !== null && last > 0) return last;
+      } catch {
+        // Not listed on this BingX market: try the other one.
+      }
+    }
+    return null;
+  }
+  const { pair } = venueSymbol(symbol);
   const url = exchange === "binance"
     ? `https://api.binance.com/api/v3/ticker/price?symbol=${pair}`
     : exchange === "bybit"
       ? `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${pair}`
-      : exchange === "bingx"
-        ? `https://open-api.bingx.com/openApi/spot/v2/ticker/price?symbol=${bingxPair}`
-        : `https://www.okx.com/api/v5/market/ticker?instId=${pair.replace(/([A-Z]+)$/, "-$1")}`;
+      : `https://www.okx.com/api/v5/market/ticker?instId=${pair.replace(/([A-Z]+)$/, "-$1")}`;
   let body: unknown;
   try {
     body = await fetchJson(url);
@@ -375,10 +489,6 @@ export async function downloadTicker(exchange: ExchangeId, symbol: string): Prom
   if (exchange === "bybit") {
     const list = (body as { result?: { list?: Array<{ lastPrice?: unknown }> } }).result?.list;
     return number(list?.[0]?.lastPrice);
-  }
-  if (exchange === "bingx") {
-    const data = (body as { data?: Array<{ price?: unknown }> }).data;
-    return number(data?.[0]?.price);
   }
   const data = (body as { data?: Array<{ last?: unknown }> }).data;
   return number(data?.[0]?.last);

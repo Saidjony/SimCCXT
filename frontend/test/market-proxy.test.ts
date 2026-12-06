@@ -89,6 +89,74 @@ describe("market fallback proxy", () => {
     assert.equal(await downloadTicker("bingx", "BTC/USDT"), 123.45);
   });
 
+  it("falls back to the BingX perpetual for a delisted spot pair", async () => {
+    const step = 300_000;
+    const start = 1_700_000_000_000;
+    const end = start + 10 * step;
+    const calls: string[] = [];
+    const swapPage = JSON.stringify({
+      code: 0,
+      data: Array.from({ length: 10 }, (_, i) => ({
+        time: end - (i + 1) * step,
+        open: "1",
+        high: "2",
+        low: "0.5",
+        close: "1.5",
+        volume: "10",
+      })),
+    });
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      // The browser cannot reach BingX directly in this test, and the spot
+      // pair is delisted on both the direct and the proxied path.
+      if (url.startsWith("https://open-api.bingx.com/openApi/swap/")) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.includes("market=swap")) {
+        return new Response(swapPage, { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ code: 100204, msg: "symbol not found.", data: [] }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "bingx",
+      symbol: "IDOL/USDT",
+      startMs: start,
+      endMs: end,
+    });
+
+    assert.equal(rows.length, 10);
+    assert.equal(rows[0][0], start);
+    assert.equal(rows[rows.length - 1][0], end - step);
+    assert.ok(calls.some((url) => url.includes("market=swap")));
+  });
+
+  it("reads the BingX perpetual quote when spot is delisted", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/swap/v2/quote/ticker")) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { symbol: "IDOL-USDT", lastPrice: "0.023488" } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ code: 100204, msg: "symbol not found.", data: [] }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    assert.equal(await downloadTicker("bingx", "IDOL/USDT"), 0.023488);
+    assert.ok(calls[0].includes("/spot/v2/ticker/price"));
+    assert.ok(calls.some((url) => url.includes("/swap/v2/quote/ticker")));
+  });
+
   it("resolves a new coin on the selected venue, then the rest of the ladder", async () => {
     const calls: string[] = [];
     globalThis.fetch = (async (input: string | URL) => {
