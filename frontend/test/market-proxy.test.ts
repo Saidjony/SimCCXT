@@ -157,6 +157,53 @@ describe("market fallback proxy", () => {
     assert.ok(calls.some((url) => url.includes("/swap/v2/quote/ticker")));
   });
 
+  it("retries a transient BingX throttle instead of failing the quote", async () => {
+    // BingX answers bursts with code 100410 / 请稍后重试 ("try again later"):
+    // the same request succeeds a moment later, so it must be retried.
+    let hits = 0;
+    globalThis.fetch = (async () => {
+      hits += 1;
+      if (hits < 3) {
+        return new Response(JSON.stringify({ code: 100410, msg: "请稍后重试" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ code: 0, data: [{ symbol: "BTC-USDT", price: "45031.28" }] }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    assert.equal(await downloadTicker("bingx", "BTC/USDT"), 45031.28);
+    assert.equal(hits, 3);
+  });
+
+  it("retries a throttled BingX klines page and then downloads it", async () => {
+    let hits = 0;
+    globalThis.fetch = (async () => {
+      hits += 1;
+      if (hits === 1) {
+        return new Response(JSON.stringify({ code: 100410, msg: "请稍后重试" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: [[1_700_000_000_000, "100.0", "101.0", "99.0", "100.5", "10.0"]],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "bingx",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+    });
+
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0][4], 100.5);
+    assert.ok(hits >= 2); // first hit was the throttle, then the retry
+  });
+
   it("resolves a new coin on the selected venue, then the rest of the ladder", async () => {
     const calls: string[] = [];
     globalThis.fetch = (async (input: string | URL) => {

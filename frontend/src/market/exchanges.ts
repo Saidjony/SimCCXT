@@ -109,31 +109,86 @@ function row(ts: unknown, o: unknown, h: unknown, l: unknown, c: unknown, v: unk
   return values as CandleRow;
 }
 
+/** Pauses between retries of a transient venue error (see `fetchJson`). */
+const TRANSIENT_BACKOFF_MS = [600, 1500, 3200];
+
+/**
+ * Venue error codes that mean "try again in a moment", not "this symbol does
+ * not exist": BingX answers `100410` / 请稍后重试 ("please try again later")
+ * when it throttles a burst, Bybit uses `10006` and OKX `50011` for their
+ * rate limits. Retrying a real error (unknown pair, bad params) would only
+ * waste seconds, so only these codes — and that one message — are retried.
+ * HTTP 429 deliberately stays out: `loadPage` turns it into a
+ * `RateLimitedError` so the caller backs off instead of hammering.
+ */
+function isTransientVenueError(code: unknown, message: string): boolean {
+  if (message.includes("请稍后重试")) return true;
+  const text = String(code);
+  return text === "100410" || text === "10006" || text === "50011";
+}
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("aborted", "AbortError"));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const host = new URL(url).hostname;
-  let response: Response;
-  try {
-    response = await fetch(url, { signal, headers: { Accept: "application/json" } });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    // "Failed to fetch" says nothing: name the host and the likely cause.
-    throw new Error(
-      `нет связи с ${host} (${error instanceof Error ? error.message : String(error)})`,
-    );
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(url, { signal, headers: { Accept: "application/json" } });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      // "Failed to fetch" says nothing: name the host and the likely cause.
+      // Network failures are NOT retried here: the caller falls back to our
+      // server, which is the useful second path.
+      throw new Error(
+        `нет связи с ${host} (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+    if (!response.ok) {
+      if (response.status === 503 && attempt < TRANSIENT_BACKOFF_MS.length) {
+        await wait(TRANSIENT_BACKOFF_MS[attempt], signal);
+        continue;
+      }
+      throw new Error(`HTTP ${response.status} from ${host}`);
+    }
+    const body: unknown = await response.json();
+    // Venue-level errors arrive with HTTP 200.
+    const err = body as { code?: unknown; msg?: unknown; retCode?: unknown; retMsg?: unknown };
+    const codeFailed = (typeof err.code === "string" || typeof err.code === "number")
+      && String(err.code) !== "0";
+    const retFailed = typeof err.retCode === "number" && err.retCode !== 0;
+    if (codeFailed || retFailed) {
+      const message = String(
+        (codeFailed ? err.msg : err.retMsg) ?? `code ${codeFailed ? err.code : err.retCode}`,
+      );
+      const code = codeFailed ? err.code : err.retCode;
+      if (isTransientVenueError(code, message) && attempt < TRANSIENT_BACKOFF_MS.length) {
+        // BingX throttles in bursts (100410 请稍后重试): the same page usually
+        // succeeds a moment later, so wait and ask again instead of failing
+        // the whole download.
+        await wait(TRANSIENT_BACKOFF_MS[attempt], signal);
+        continue;
+      }
+      throw new Error(message);
+    }
+    return body;
   }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${host}`);
-  }
-  const body: unknown = await response.json();
-  // Venue-level errors arrive with HTTP 200.
-  const err = body as { code?: unknown; msg?: unknown; retCode?: unknown; retMsg?: unknown };
-  if ((typeof err.code === "string" || typeof err.code === "number") && String(err.code) !== "0") {
-    throw new Error(String(err.msg ?? `code ${err.code}`));
-  }
-  if (typeof err.retCode === "number" && err.retCode !== 0) {
-    throw new Error(String(err.retMsg ?? `retCode ${err.retCode}`));
-  }
-  return body;
 }
 
 /**
