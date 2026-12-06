@@ -9,7 +9,7 @@ import type {
   ReplayState,
   ReplayWindow,
 } from "../types/protocol";
-import { applyCandleDelta, protectionSymbol } from "../types/protocol";
+import { EXCHANGE_IDS, applyCandleDelta, protectionSymbol } from "../types/protocol";
 import { CRITERIA } from "../trade/criteria";
 import { isTimeframe, type Timeframe } from "../market/timeframes";
 
@@ -48,12 +48,20 @@ export type NewDrawing =
 export interface CoinEntry {
   symbol: string;
   flagged: boolean;
+  /** Venue this coin was downloaded from. Kept per coin so changing the
+   *  picker (or adding a coin elsewhere) never re-downloads other coins. */
+  exchange: ExchangeId;
 }
 
 export interface MarketQuote {
   exchange: ExchangeId | null;
   last: number;
   error?: string;
+}
+
+/** One quote slot per coin AND venue: the same symbol may be watched twice. */
+export function quoteKey(exchange: ExchangeId, symbol: string): string {
+  return `${exchange}|${symbol}`;
 }
 
 function loadExchange(): ExchangeId {
@@ -76,11 +84,10 @@ function persistExchange(exchange: ExchangeId): void {
 
 const WATCHLIST_KEY = "simccxt.watchlist.v1";
 const EXCHANGE_KEY = "simccxt.exchange.v1";
-const EXCHANGE_IDS: ExchangeId[] = ["binance", "bybit", "okx"];
 const REPLAY_WINDOW_KEY = "simccxt.replay-window.v1";
 const TIMEFRAME_KEY = "simccxt.timeframe.v1";
 const DRAWINGS_KEY = "simccxt.drawings.v1";
-const DEFAULT_WATCHLIST: CoinEntry[] = [
+const DEFAULT_WATCHLIST: Array<{ symbol: string; flagged: boolean }> = [
   { symbol: "BTC/USDT", flagged: false },
   { symbol: "ETH/USDT", flagged: false },
   { symbol: "SOL/USDT", flagged: false },
@@ -176,6 +183,7 @@ export function normalizeSymbol(raw: string): string | null {
 }
 
 function loadWatchlist(): CoinEntry[] {
+  const fallback = loadExchange();
   try {
     const raw = window.localStorage.getItem(WATCHLIST_KEY);
     if (raw) {
@@ -184,10 +192,15 @@ function loadWatchlist(): CoinEntry[] {
         const out: CoinEntry[] = [];
         for (const e of parsed) {
           if (e && typeof e === "object") {
-            const rec = e as { symbol?: unknown; flagged?: unknown };
+            const rec = e as { symbol?: unknown; flagged?: unknown; exchange?: unknown };
             const sym = normalizeSymbol(String(rec.symbol ?? ""));
             if (sym && !out.some((c) => c.symbol === sym)) {
-              out.push({ symbol: sym, flagged: Boolean(rec.flagged) });
+              // Watchlists written before per-coin venues have no `exchange`:
+              // assign the venue that was selected back then, not today's.
+              const exchange = EXCHANGE_IDS.includes(rec.exchange as ExchangeId)
+                ? (rec.exchange as ExchangeId)
+                : fallback;
+              out.push({ symbol: sym, flagged: Boolean(rec.flagged), exchange });
             }
           }
         }
@@ -197,7 +210,7 @@ function loadWatchlist(): CoinEntry[] {
   } catch {
     // private mode / corrupt data: fall through to defaults
   }
-  return DEFAULT_WATCHLIST.map((c) => ({ ...c }));
+  return DEFAULT_WATCHLIST.map((c) => ({ ...c, exchange: fallback }));
 }
 
 function persistWatchlist(list: CoinEntry[]): void {
@@ -745,6 +758,28 @@ function nextDrawingId(): string {
   return "d" + drawingSeq.toString(36) + Date.now().toString(36).slice(-4);
 }
 
+/**
+ * Drop one coin's trades from the browser copy: fills, the stops/targets
+ * attached to them and the last-order hint. Drawings and the results
+ * checklist stay — deleting trades must not touch the chart. Persisted
+ * history is rewritten so a reload cannot resurrect the trades.
+ */
+function forgetSymbolTrades(symbol: string): void {
+  const fills = state.fills.filter((fill) => fill.symbol !== symbol);
+  const protections: Record<string, TradeProtection> = {};
+  for (const [key, value] of Object.entries(state.entryProtections)) {
+    // Keys are `engine|symbol|orderId|timestamp` (see `protectionKey`).
+    if (protectionSymbol(key) !== symbol) protections[key] = value;
+  }
+  set({
+    fills,
+    entryProtections: protections,
+    lastOrder: state.lastOrder?.symbol === symbol ? null : state.lastOrder,
+  });
+  persistFillHistory(fills);
+  persistProtections(protections);
+}
+
 export const store = {
   setStatus(s: SimState["status"]): void {
     set({ status: s });
@@ -775,6 +810,15 @@ export const store = {
   ): void {
     const selectedExchange = EXCHANGE_IDS.includes(exchange) ? exchange : state.exchange;
     const mergedFills = mergeFills(state.fills, fills);
+    // The active series is authoritative for the coin's venue: after an
+    // explicit venue switch (or a restored session) the watchlist row follows
+    // the data that was actually loaded, so a later click loads the same file.
+    const active = state.watchlist.find((coin) => coin.symbol === symbol);
+    const watchlist = active && active.exchange !== selectedExchange
+      ? state.watchlist.map((coin) =>
+          coin.symbol === symbol ? { ...coin, exchange: selectedExchange } : coin)
+      : state.watchlist;
+    if (watchlist !== state.watchlist) persistWatchlist(watchlist);
     // Coin switch: stash the active coin's drawings, pull in the incoming
     // coin's own set (empty if never drawn on). Same coin (replay reset,
     // reconnect, timeframe change): drawings stay untouched — they are
@@ -799,6 +843,7 @@ export const store = {
       error: null,
       drawings,
       drawingsBySymbol,
+      watchlist,
       // Risk-based sizing needs the venue's fee rates; keep the last known.
       feeRates: account.fees ?? state.feeRates,
       // A selection points into the stashed set: drop it when coins change.
@@ -874,16 +919,19 @@ export const store = {
   },
   applyMarketLookup(
     quotes: Array<{ symbol: string; exchange: ExchangeId; last: number }>,
-    failures: Array<{ symbol: string; error: string }>,
+    failures: Array<{ symbol: string; exchange: ExchangeId; error: string }>,
   ): void {
     const marketQuotes = { ...state.marketQuotes };
     for (const quote of quotes) {
       if (Number.isFinite(quote.last) && quote.last > 0) {
-        marketQuotes[quote.symbol] = { exchange: quote.exchange, last: quote.last };
+        marketQuotes[quoteKey(quote.exchange, quote.symbol)] = {
+          exchange: quote.exchange,
+          last: quote.last,
+        };
       }
     }
     for (const failure of failures) {
-      marketQuotes[failure.symbol] = {
+      marketQuotes[quoteKey(failure.exchange, failure.symbol)] = {
         exchange: null,
         last: 0,
         error: failure.error,
@@ -1073,11 +1121,13 @@ export const store = {
     }
     return null;
   },
-  /** Add a coin (already-normalized symbol). Returns null if dup/invalid. */
-  addCoin(raw: string): string | null {
+  /** Add a coin (already-normalized symbol) on the venue it resolved to.
+   *  Returns null if it is a duplicate or invalid. */
+  addCoin(raw: string, exchange: ExchangeId): string | null {
     const sym = normalizeSymbol(raw);
     if (!sym || state.watchlist.some((c) => c.symbol === sym)) return null;
-    const watchlist = [...state.watchlist, { symbol: sym, flagged: false }];
+    if (!EXCHANGE_IDS.includes(exchange)) return null;
+    const watchlist = [...state.watchlist, { symbol: sym, flagged: false, exchange }];
     set({ watchlist });
     persistWatchlist(watchlist);
     return sym;
@@ -1128,25 +1178,29 @@ export const store = {
     persistDrawings({ ...state.drawingsBySymbol, [state.symbol]: [] });
   },
   /**
-   * Forget everything this coin accumulated: its drawings, results checklist,
-   * closed trades and the stops/targets that came with them. Used by the trash
-   * button so the chart looks like a coin that was just added to the
-   * watchlist — the replay clock and the account balance are global and stay
-   * untouched.
+   * Delete one coin's trades (fills + their protections) from the browser
+   * copy. Drawings and the results checklist are deliberately kept: this is
+   * what the drawing toolbar's trash button does.
    *
    * This is only the browser's copy. The caller must also run
-   * `clearLocalSymbol()` (see `chart/DrawBar.tsx`): the WASM engine and the
-   * server's mirrored ledger keep their own fills, and leaving them behind is
-   * exactly what made deleted trades reappear after a diary refresh.
+   * `clearLocalSymbol(symbol)` (see `chart/DrawBar.tsx`): the WASM engine and
+   * the server's mirrored ledger keep their own fills, and leaving them
+   * behind is exactly what made deleted trades reappear after a diary
+   * refresh.
    */
-  resetSymbolData(): void {
-    const symbol = state.symbol;
-    const fills = state.fills.filter((fill) => fill.symbol !== symbol);
-    const protections: Record<string, TradeProtection> = {};
-    for (const [key, value] of Object.entries(state.entryProtections)) {
-      // Keys are `engine|symbol|orderId|timestamp` (see `protectionKey`).
-      if (protectionSymbol(key) !== symbol) protections[key] = value;
-    }
+  deleteSymbolTrades(symbol: string): void {
+    forgetSymbolTrades(symbol);
+  },
+  /**
+   * Forget everything a coin accumulated: trades, drawings, results
+   * checklist and its watchlist quote. Used when the coin is removed from
+   * the list, so re-adding it later starts from a clean slate instead of
+   * resurrecting old drawings and statistics. The caller must also evict
+   * the cached series and run `clearLocalSymbol(symbol)` for the engine and
+   * server copies (see `components/CoinList.tsx`).
+   */
+  purgeSymbolData(symbol: string): void {
+    forgetSymbolTrades(symbol);
     // Results (setup checklist) are per symbol AND timeframe; drop every
     // interval so switching the chart does not bring the chips back.
     const chartCriteria = { ...state.chartCriteria };
@@ -1154,21 +1208,21 @@ export const store = {
     for (const key of Object.keys(chartCriteria)) {
       if (key.startsWith(prefix)) delete chartCriteria[key];
     }
-    // Keep `drawingsBySymbol` in step with the chart, otherwise switching away
-    // and back restored the "deleted" drawings from this map.
-    const drawingsBySymbol = { ...state.drawingsBySymbol, [symbol]: [] };
-    set({
-      drawings: [],
-      drawingsBySymbol,
-      chartCriteria,
-      selectedId: null,
-      fills,
-      entryProtections: protections,
-      lastOrder: state.lastOrder?.symbol === symbol ? null : state.lastOrder,
-    });
+    const drawingsBySymbol = { ...state.drawingsBySymbol };
+    delete drawingsBySymbol[symbol];
+    // Quotes are keyed `exchange|symbol`; drop the removed coin's slot too.
+    const marketQuotes: SimState["marketQuotes"] = {};
+    for (const [key, value] of Object.entries(state.marketQuotes)) {
+      if (!key.endsWith(`|${symbol}`)) marketQuotes[key] = value;
+    }
+    const patch: Partial<SimState> = { drawingsBySymbol, chartCriteria, marketQuotes };
+    // Only the chart on screen holds a live copy; other coins keep theirs.
+    if (state.symbol === symbol) {
+      patch.drawings = [];
+      patch.selectedId = null;
+    }
+    set(patch);
     persistDrawings(drawingsBySymbol);
-    persistFillHistory(fills);
-    persistProtections(protections);
     persistChartCriteria(chartCriteria);
   },
 };

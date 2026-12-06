@@ -22,10 +22,11 @@ import { chartCriteriaKey, getState, store, useSim } from "../state/store";
 import { sendSim, subscribeSim } from "../websocket/connection";
 import type { Drawing, Tool } from "../state/store";
 import { criterionLabel } from "../trade/criteria";
-import { SPEED_DOWN_CODES, SPEED_UP_CODES, nextSpeed } from "../replay/speed";
 import {
   fillChronology,
+  formatChangePct,
   formatPriceValue,
+  formatRangePct,
   invertTime,
   nearestCandleTime,
   positionDirection,
@@ -343,15 +344,8 @@ export function Chart(): JSX.Element {
     });
     ro.observe(el);
 
-    // [ / ] (any keyboard layout: matched on e.code) walk the replay speed one
-    // rung. The server owns the clock, so this only sends the command — same
-    // path the dropdown takes.
-    const stepSpeed = (dir: 1 | -1): void => {
-      const speed = nextSpeed(getState().replay.speed, dir);
-      store.setReplaySpeed(speed); // optimistic: chained presses read this back
-      sendSim({ type: "replay", action: "set_speed", speed });
-    };
-
+    // Drawing keys only. Replay hotkeys (Space, arrows, [ ]) live in
+    // `app/useGlobalReplayHotkeys.ts` so they also work outside this chart.
     const onKey = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, button, a, summary, [contenteditable='true'], [role='button']")) {
@@ -374,21 +368,6 @@ export function Chart(): JSX.Element {
         if (dragRef.current) endDrawingDrag();
         cancelBrushStroke();
         syncChartInteractions();
-      } else if (!e.repeat && e.key === " ") {
-        e.preventDefault();
-        sendSim({ type: "replay", action: getState().replay.paused ? "play" : "pause" });
-      } else if (!e.repeat && e.key === "ArrowRight") {
-        e.preventDefault();
-        sendSim({ type: "replay", action: "step", steps: 1 });
-      } else if (!e.repeat && e.key === "Home") {
-        e.preventDefault();
-        sendSim({ type: "replay", action: "reset" });
-      } else if (!e.repeat && SPEED_UP_CODES.has(e.code)) {
-        e.preventDefault();
-        stepSpeed(1);
-      } else if (!e.repeat && SPEED_DOWN_CODES.has(e.code)) {
-        e.preventDefault();
-        stepSpeed(-1);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -427,10 +406,14 @@ export function Chart(): JSX.Element {
         | undefined;
       if (data && typeof data.close === "number" && typeof data.open === "number") {
         const up = data.close >= data.open;
+        const high = data.high ?? 0;
+        const low = data.low ?? 0;
         setHover({
           text:
-            "O " + formatPriceValue(data.open) + "  H " + formatPriceValue(data.high ?? 0) +
-            "  L " + formatPriceValue(data.low ?? 0) + "  C " + formatPriceValue(data.close),
+            "O " + formatPriceValue(data.open) + "  H " + formatPriceValue(high) +
+            "  L " + formatPriceValue(low) + "  C " + formatPriceValue(data.close) +
+            "  (O/C " + formatChangePct(data.open, data.close) +
+            " · H/L " + formatRangePct(low, high, up) + ")",
           up,
         });
       } else {

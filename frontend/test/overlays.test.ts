@@ -9,8 +9,10 @@ import {
   priceAxisFormat,
   priceTick,
   countBars,
+  formatChangePct,
   formatCompactUsdt,
   formatPriceValue,
+  formatRangePct,
   formatRuler,
   invertTime,
   nearestCandleTime,
@@ -369,6 +371,34 @@ describe("formatPriceValue", () => {
     assert.equal(formatPriceValue(1.3115), "1.3115");
     assert.equal(formatPriceValue(79_967.9), "79967.9");
     assert.equal(formatPriceValue(0.000001), "0.000001");
+  });
+});
+
+describe("formatChangePct", () => {
+  it("formats the O/C and H/L percents shown next to a bar's OHLC", () => {
+    assert.equal(formatChangePct(100, 101.5), "+1.50%");
+    assert.equal(formatChangePct(100, 99.75), "-0.25%");
+    assert.equal(formatChangePct(99, 102), "+3.03%");
+    assert.equal(formatChangePct(100, 100), "+0.00%");
+  });
+
+  it("shows a placeholder without a usable base price", () => {
+    assert.equal(formatChangePct(0, 10), "—");
+    assert.equal(formatChangePct(-5, 10), "—");
+    assert.equal(formatChangePct(100, Number.NaN), "—");
+  });
+});
+
+describe("formatRangePct", () => {
+  it("signs the range by the bar direction, like O/C", () => {
+    assert.equal(formatRangePct(99, 102, true), "+3.03%");
+    assert.equal(formatRangePct(99, 102, false), "-3.03%");
+    assert.equal(formatRangePct(100, 100, false), "-0.00%");
+  });
+
+  it("shows a placeholder without a usable low", () => {
+    assert.equal(formatRangePct(0, 10, true), "—");
+    assert.equal(formatRangePct(100, Number.NaN, true), "—");
   });
 });
 

@@ -12,6 +12,7 @@ import type { BitmapCoordinatesRenderingScope, CanvasRenderingTarget2D } from "f
 import { positionsBox, positionsLine } from "@tradingview/lwc-toolkit/dimensions/positions";
 import { drawRoundRectWithBorder } from "@tradingview/lwc-toolkit/canvas/round-rect";
 import { getDashPattern, LineStyle } from "@tradingview/lwc-toolkit/line-style";
+import { createTextWidthCache } from "@tradingview/lwc-toolkit/text/measure";
 import type {
   Coordinate,
   IChartApi,
@@ -137,16 +138,16 @@ export function makeConv(
   };
 }
 
-/** Offscreen 2D context used to measure label text (created once, lazily). */
-let measureCtx: CanvasRenderingContext2D | null = null;
+/**
+ * Shared, bounded cache of label widths. The toolkit creates the measuring
+ * canvas lazily, so importing this module still touches no DOM.
+ */
+const textWidths = createTextWidthCache();
 
 /** Width of a text run in CSS pixels, at the chip's font. */
 export function measureText(text: string, fontSize: number, weight = "400"): number {
-  if (typeof document === "undefined") return text.length * fontSize * 0.6;
-  if (!measureCtx) measureCtx = document.createElement("canvas").getContext("2d");
-  if (!measureCtx) return text.length * fontSize * 0.6;
-  measureCtx.font = `${weight} ${fontSize}px ${FONT_FAMILY}`;
-  return measureCtx.measureText(text).width;
+  const width = textWidths.measure(`${weight} ${fontSize}px ${FONT_FAMILY}`, text);
+  return width ?? text.length * fontSize * 0.6;
 }
 
 /** Hit-test tolerance in CSS pixels: generous enough for a mouse, tight enough to stay precise. */

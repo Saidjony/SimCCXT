@@ -1,4 +1,5 @@
 import type { IChartApi, ISeriesApi } from "lightweight-charts";
+import { createCoalescedTask } from "@tradingview/lwc-toolkit/scheduling/coalesced-task";
 import { priceAxisFormat } from "./overlays";
 
 export function watchAdaptivePriceAxis(
@@ -7,20 +8,19 @@ export function watchAdaptivePriceAxis(
   element: HTMLElement,
   getPrice: () => number,
 ): { refresh: () => void; dispose: () => void } {
-  let frame = 0;
   let lastFormat = "";
 
-  const update = (): void => {
-    frame = 0;
-    const format = priceAxisFormat(getPrice(), series.priceScale().getVisibleRange());
-    const key = `${format.precision}:${format.minMove}`;
-    if (key === lastFormat) return;
-    lastFormat = key;
-    series.applyOptions({ priceFormat: { type: "price", ...format } });
-  };
-  const refresh = (): void => {
-    if (frame === 0) frame = window.requestAnimationFrame(update);
-  };
+  const update = createCoalescedTask(
+    () => {
+      const format = priceAxisFormat(getPrice(), series.priceScale().getVisibleRange());
+      const key = `${format.precision}:${format.minMove}`;
+      if (key === lastFormat) return;
+      lastFormat = key;
+      series.applyOptions({ priceFormat: { type: "price", ...format } });
+    },
+    (callback) => window.requestAnimationFrame(callback),
+  );
+  const refresh = (): void => update.schedule();
   const onWheel = (): void => refresh();
 
   element.addEventListener("pointermove", refresh, { passive: true });
@@ -34,7 +34,7 @@ export function watchAdaptivePriceAxis(
       element.removeEventListener("pointermove", refresh);
       element.removeEventListener("wheel", onWheel);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(refresh);
-      if (frame !== 0) window.cancelAnimationFrame(frame);
+      update.cancel();
     },
   };
 }

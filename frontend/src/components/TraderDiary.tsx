@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent } from "react";
 import {
   BarSeries,
   ColorType,
@@ -17,6 +18,7 @@ import type {
 } from "lightweight-charts";
 import type { CandleRow, DiaryData, DiaryPosition, DiaryTrade } from "../types/protocol";
 import type { ExchangeId } from "../types/protocol";
+import { EXCHANGE_IDS } from "../types/protocol";
 import { apiUrl } from "../websocket/connection";
 import {
   chartWindows,
@@ -61,6 +63,31 @@ function fmtExcursion(r: number | null, pct: number | null, sign: "+" | "−"): 
 interface SortState {
   by: "time" | "duration" | "r" | "pnl";
   dir: "asc" | "desc";
+}
+
+/**
+ * Return to the terminal without ever creating a second live socket for the
+ * same session token.
+ *
+ * - Opened in this tab (the "Мои сделки" link): go back through history, which
+ *   re-attaches the session the server parked when the terminal unloaded.
+ * - Opened in its own tab (challenge board): close it, so the terminal in the
+ *   original tab keeps its socket and its stats.
+ * - Standalone deep link: fall back to the plain "/" navigation.
+ */
+function backToTerminal(event: MouseEvent<HTMLAnchorElement>): void {
+  if (window.history.length > 1) {
+    event.preventDefault();
+    window.history.back();
+    return;
+  }
+  event.preventDefault();
+  window.close();
+  // Browsers only allow closing script-opened tabs. If this one was not, the
+  // location still has to move; a standalone deep link has no socket to steal.
+  window.setTimeout(() => {
+    if (!window.closed) window.location.assign("/");
+  }, 50);
 }
 
 /**
@@ -193,8 +220,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     // server only told us which symbol/timeframe/range the trader replayed.
     const timeframe = timeframeOr(diary.timeframe, "5m");
     const venue = (diary.exchange ?? "binance") as ExchangeId;
-    const known: ExchangeId[] = ["binance", "bybit", "okx"];
-    const target = known.includes(venue) ? venue : "binance";
+    const target = EXCHANGE_IDS.includes(venue) ? venue : "binance";
     // No trades on this symbol: one small window at the reveal point instead
     // of the session's whole history.
     const anchor =
@@ -246,7 +272,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   if (error || !diary) {
     return (
       <div className="diary-page">
-        <a className="diary-back" href="/">
+        <a className="diary-back" href="/" onClick={backToTerminal}>
           ← к терминалу
         </a>
         <div className="diary-note err">{error || "Трейдер не найден"}</div>
@@ -260,7 +286,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   return (
     <div className="diary-page">
       <div className="diary-head">
-        <a className="diary-back" href="/">
+        <a className="diary-back" href="/" onClick={backToTerminal}>
           ← к терминалу
         </a>
         <span className="diary-nick">{diary.nick}</span>

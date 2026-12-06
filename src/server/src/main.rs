@@ -1974,7 +1974,13 @@ impl Engine {
 
     fn handle_diary(&self, nick: &str, reply: oneshot::Sender<Value>) {
         let mut result = json!({"type": "diary", "nick": nick, "error": "trader not found"});
-        for s in self.sessions.values() {
+        // A terminal that opened the diary in the SAME tab is parked by the
+        // time the HTTP request arrives. Looking only at live sockets made the
+        // diary answer 404 right after leaving the terminal, and going back
+        // then started a fresh session. Parked sessions still carry the full
+        // mirror, so include them here.
+        let parked = self.detached.values().map(|detached| &detached.session);
+        for s in self.sessions.values().chain(parked) {
             if s.nick != nick {
                 continue;
             }
@@ -2827,6 +2833,7 @@ enum Venue {
     Binance,
     Bybit,
     Okx,
+    BingX,
 }
 
 /// One klines page, validated so the server can never be pointed at an
@@ -2838,6 +2845,8 @@ struct KlineQuery {
     start_ms: i64,
     end_ms: i64,
     limit: u32,
+    /// BingX perpetual instead of spot (delisted spot pairs such as IDOL/USDT).
+    swap: bool,
 }
 
 /// `BTC/USDT` -> `(BTC, USDT)`. Uppercase alphanumerics only, so the value can
@@ -2865,6 +2874,7 @@ fn parse_venue(value: &str) -> Result<Venue, String> {
         "binance" => Ok(Venue::Binance),
         "bybit" => Ok(Venue::Bybit),
         "okx" => Ok(Venue::Okx),
+        "bingx" => Ok(Venue::BingX),
         other => Err(format!("unknown exchange: {other}")),
     }
 }
@@ -2902,7 +2912,18 @@ fn parse_kline_query(query: &str) -> Result<KlineQuery, String> {
             .clamp(1, 1000),
         None => 1000,
     };
-    Ok(KlineQuery { venue, symbol, start_ms, end_ms, limit })
+    let swap = parse_market(&params, venue)?;
+    Ok(KlineQuery { venue, symbol, start_ms, end_ms, limit, swap })
+}
+
+/// `market=swap` is the only optional market; it exists because BingX keeps
+/// some pairs only on its perpetual exchange. Every other venue is spot-only.
+fn parse_market(params: &HashMap<String, String>, venue: Venue) -> Result<bool, String> {
+    match params.get("market").map(String::as_str) {
+        None | Some("spot") => Ok(false),
+        Some("swap") if venue == Venue::BingX => Ok(true),
+        Some(_) => Err("market must be \"spot\" or \"swap\" (swap only for bingx)".to_string()),
+    }
 }
 
 /// One watchlist quote (the last price) — same validation, no time range.
@@ -2910,6 +2931,8 @@ fn parse_kline_query(query: &str) -> Result<KlineQuery, String> {
 struct TickerQuery {
     venue: Venue,
     symbol: String,
+    /// BingX perpetual instead of spot (see `KlineQuery::swap`).
+    swap: bool,
 }
 
 fn parse_ticker_query(query: &str) -> Result<TickerQuery, String> {
@@ -2925,7 +2948,8 @@ fn parse_ticker_query(query: &str) -> Result<TickerQuery, String> {
     if parse_pair(&symbol).is_none() {
         return Err("symbol must look like BTC/USDT".to_string());
     }
-    Ok(TickerQuery { venue, symbol })
+    let swap = parse_market(&params, venue)?;
+    Ok(TickerQuery { venue, symbol, swap })
 }
 
 /// Same URL the browser would call directly (`downloadTicker` in
@@ -2941,6 +2965,18 @@ fn ticker_url(query: &TickerQuery) -> String {
         ),
         Venue::Okx => {
             format!("https://www.okx.com/api/v5/market/ticker?instId={base}-{quote}")
+        }
+        Venue::BingX => {
+            if query.swap {
+                // USDT-M perpetual; the browser builder uses the same URL.
+                format!(
+                    "https://open-api.bingx.com/openApi/swap/v2/quote/ticker?symbol={base}-{quote}"
+                )
+            } else {
+                format!(
+                    "https://open-api.bingx.com/openApi/spot/v2/ticker/price?symbol={base}-{quote}"
+                )
+            }
         }
     }
 }
@@ -2962,8 +2998,36 @@ fn kline_url(query: &KlineQuery) -> String {
         Venue::Okx => format!(
             "https://www.okx.com/api/v5/market/history-candles?instId={base}-{quote}&bar=5m&limit={}&after={}",
             query.limit.min(100),
-            query.start_ms
+            query.end_ms
         ),
+        Venue::BingX => {
+            if query.swap {
+                // Perpetual klines, for spot pairs BingX has delisted. This
+                // endpoint returns the newest `limit` bars in the range (max
+                // 1440), so the browser pages backward.
+                return format!(
+                    "https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol={base}-{quote}&interval=5m&startTime={}&endTime={}&limit={}",
+                    query.start_ms,
+                    query.end_ms,
+                    query.limit.min(1440)
+                );
+            }
+            // The browser builder picks the same endpoint: history for bars
+            // older than ~24 h, the spot endpoint for the recent tail.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            let base_url = if query.start_ms < now_ms - 24 * 3_600_000 {
+                "https://open-api.bingx.com/openApi/market/his/v1/kline"
+            } else {
+                "https://open-api.bingx.com/openApi/spot/v1/market/kline"
+            };
+            format!(
+                "{base_url}?symbol={base}-{quote}&interval=5m&startTime={}&endTime={}&limit={}",
+                query.start_ms, query.end_ms, query.limit
+            )
+        }
     }
 }
 
@@ -5091,6 +5155,7 @@ mod tests {
                 start_ms: 1000,
                 end_ms: 2000,
                 limit: 1000,
+                swap: false,
             }
         );
         assert_eq!(
@@ -5107,6 +5172,7 @@ mod tests {
             start_ms: 5,
             end_ms: 9,
             limit: 7,
+            swap: false,
         };
         assert_eq!(
             kline_url(&bybit),
@@ -5118,12 +5184,42 @@ mod tests {
             start_ms: 42,
             end_ms: 99,
             limit: 1000,
+            swap: false,
         };
-        // OKX caps history-candles at 100 per page and pages by `after`.
+        // OKX caps history-candles at 100 per page and pages by `after`, i.e.
+        // the page of bars immediately older than the window END.
         assert_eq!(
             kline_url(&okx),
-            "https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=5m&limit=100&after=42"
+            "https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=5m&limit=100&after=99"
         );
+        let bingx = KlineQuery {
+            venue: Venue::BingX,
+            symbol: "BTC/USDT".into(),
+            start_ms: 1000,
+            end_ms: 2000,
+            limit: 500,
+            swap: false,
+        };
+        // Old bars go through the history endpoint; the symbol uses a hyphen.
+        assert_eq!(
+            kline_url(&bingx),
+            "https://open-api.bingx.com/openApi/market/his/v1/kline?symbol=BTC-USDT&interval=5m&startTime=1000&endTime=2000&limit=500"
+        );
+        // A delisted spot pair can still be charted on the perpetual.
+        let bingx_swap = KlineQuery { swap: true, ..bingx };
+        assert_eq!(
+            kline_url(&bingx_swap),
+            "https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol=BTC-USDT&interval=5m&startTime=1000&endTime=2000&limit=500"
+        );
+        let parsed_swap = parse_kline_query(
+            "exchange=bingx&symbol=IDOL%2FUSDT&start_ms=1000&end_ms=2000&market=swap",
+        )
+        .unwrap();
+        assert!(parsed_swap.swap);
+        assert!(parse_kline_query(
+            "exchange=binance&symbol=BTC%2FUSDT&start_ms=1000&end_ms=2000&market=swap"
+        )
+        .is_err());
     }
 
     #[test]
@@ -5171,12 +5267,26 @@ mod tests {
         let query = parse_ticker_query("exchange=bybit&symbol=ETH%2FUSDT").unwrap();
         assert_eq!(
             query,
-            TickerQuery { venue: Venue::Bybit, symbol: "ETH/USDT".into() }
+            TickerQuery { venue: Venue::Bybit, symbol: "ETH/USDT".into(), swap: false }
         );
         assert_eq!(
             ticker_url(&query),
             "https://api.bybit.com/v5/market/tickers?category=spot&symbol=ETHUSDT"
         );
+        let bingx = parse_ticker_query("exchange=bingx&symbol=BTC%2FUSDT").unwrap();
+        assert_eq!(
+            ticker_url(&bingx),
+            "https://open-api.bingx.com/openApi/spot/v2/ticker/price?symbol=BTC-USDT"
+        );
+        assert_eq!(bingx.venue, Venue::BingX);
+        let bingx_swap =
+            parse_ticker_query("exchange=bingx&symbol=IDOL%2FUSDT&market=swap").unwrap();
+        assert_eq!(
+            ticker_url(&bingx_swap),
+            "https://open-api.bingx.com/openApi/swap/v2/quote/ticker?symbol=IDOL-USDT"
+        );
+        // Only BingX has a perpetual in this terminal.
+        assert!(parse_ticker_query("exchange=binance&symbol=BTC%2FUSDT&market=swap").is_err());
         assert_eq!(
             route_request("GET", "/api/market/ticker?exchange=okx&symbol=BTC%2FUSDT"),
             HttpRoute::Ticker("exchange=okx&symbol=BTC%2FUSDT".into())

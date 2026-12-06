@@ -42,13 +42,31 @@ export function subscribeSim(
  */
 let warming = false;
 let warmAgain = false;
-export function warmMarketData(symbols: string[]): void {
-  if (symbols.length === 0) return;
+export interface MarketTarget {
+  symbol: string;
+  exchange: ExchangeId;
+}
+
+/** One target per coin+venue (the watchlist itself already dedupes symbols). */
+function uniqueTargets(targets: readonly MarketTarget[]): MarketTarget[] {
+  const seen = new Set<string>();
+  const out: MarketTarget[] = [];
+  for (const target of targets) {
+    const key = `${target.exchange}|${target.symbol}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(target);
+  }
+  return out;
+}
+
+export function warmMarketData(targets: readonly MarketTarget[]): void {
+  const unique = uniqueTargets(targets);
+  if (unique.length === 0) return;
   if (warming) {
     warmAgain = true; // a coin was added while the loop ran
     return;
   }
-  const exchange = getState().exchange;
   // Pin the date window: the default one is derived from `Date.now()` and is
   // re-created on every page load, so an unpinned warm-up could ask for a
   // window a few bars wider than the one on disk — and "a few bars wider" is a
@@ -63,34 +81,45 @@ export function warmMarketData(symbols: string[]): void {
   }
   const range = getState().replayWindow;
   warming = true;
-  store.startPreload(symbols.length);
+  store.startPreload(unique.length);
   void (async () => {
     let done = 0;
     let failed = 0;
     try {
-      await prefetchSeries(symbols, exchange, range.start_ms, range.end_ms, {
-        onStart: (symbol) => store.advancePreload(done, symbols.length, failed, `${symbol} · ${BASE_TIMEFRAME}`),
+      await prefetchSeries(unique, range.start_ms, range.end_ms, {
+        onStart: (symbol) => {
+          const target = unique.find((item) => item.symbol === symbol);
+          store.advancePreload(
+            done,
+            unique.length,
+            failed,
+            `${symbol} · ${BASE_TIMEFRAME}${target ? ` · ${target.exchange}` : ""}`,
+          );
+        },
         onDone: (_symbol, didFail) => {
           done += 1;
           if (didFail) failed += 1;
         },
         shouldStop: () => {
           const current = getState();
-          // A different venue or a new date window makes the rest moot; the
-          // effect that re-ran the warm-up starts the right batch.
-          return current.exchange !== exchange
-            || current.replayWindow.start_ms !== range.start_ms
+          // A new date window makes the rest moot; the effect that re-ran the
+          // warm-up starts the right batch. The selected venue is NOT a
+          // dependency: each coin keeps its own venue.
+          return current.replayWindow.start_ms !== range.start_ms
             || current.replayWindow.end_ms !== range.end_ms;
         },
       });
     } finally {
-      store.finishPreload(done, symbols.length, failed);
+      store.finishPreload(done, unique.length, failed);
       warming = false;
     }
     if (warmAgain) {
       warmAgain = false;
       const state = getState();
-      warmMarketData(state.watchlist.map((coin) => coin.symbol));
+      warmMarketData(state.watchlist.map((coin) => ({
+        symbol: coin.symbol,
+        exchange: coin.exchange,
+      })));
     }
   })();
 }
@@ -100,19 +129,24 @@ export function availableTimeframes(): readonly Timeframe[] {
   return TIMEFRAMES;
 }
 
-/** Request current prices for the watchlist directly from the venue. */
-export function lookupMarketsSim(symbols: string[], exchange: ExchangeId): void {
-  if (symbols.length === 0) return;
+/** Request current prices for the watchlist directly from each coin's venue. */
+export function lookupMarketsSim(targets: readonly MarketTarget[]): void {
+  const unique = uniqueTargets(targets);
+  if (unique.length === 0) return;
   void (async () => {
     const quotes: Array<{ symbol: string; exchange: ExchangeId; last: number }> = [];
-    const failures: Array<{ symbol: string; error: string }> = [];
-    await Promise.all(symbols.map(async (symbol) => {
+    const failures: Array<{ symbol: string; exchange: ExchangeId; error: string }> = [];
+    await Promise.all(unique.map(async ({ symbol, exchange }) => {
       try {
         const last = await downloadTicker(exchange, symbol);
         if (last !== null && last > 0) quotes.push({ symbol, exchange, last });
-        else failures.push({ symbol, error: "нет цены" });
+        else failures.push({ symbol, exchange, error: "нет цены" });
       } catch (error) {
-        failures.push({ symbol, error: error instanceof Error ? error.message : String(error) });
+        failures.push({
+          symbol,
+          exchange,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }));
     store.applyMarketLookup(quotes, failures);

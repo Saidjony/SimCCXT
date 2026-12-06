@@ -18,7 +18,12 @@ function initSession(): void {
     risk_usdt: getState().fixedRiskUsdt,
     capital_usdt: getState().initialCapitalUsdt,
   });
-  subscribeSim(getState().symbol, getState().timeframe, getState().exchange);
+  subscribeSim(
+    getState().symbol,
+    getState().timeframe,
+    getState().watchlist.find((coin) => coin.symbol === getState().symbol)?.exchange
+      ?? getState().exchange,
+  );
   // A fresh session (first visit, server restart, expired parked session) has
   // no fills of its own, while this browser still has the whole history in
   // localStorage. Re-mirror it, otherwise reopening the site leaves the diary

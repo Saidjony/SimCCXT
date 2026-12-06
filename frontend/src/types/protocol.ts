@@ -5,7 +5,10 @@
 
 // A candle row is always [ts_ms, open, high, low, close, volume].
 export type CandleRow = [number, number, number, number, number, number];
-export type ExchangeId = "binance" | "bybit" | "okx";
+/** Venues the terminal can download from. Keep in sync with `parse_venue`
+ *  in src/server/src/main.rs and the picker in app/TradingTerminal.tsx. */
+export const EXCHANGE_IDS = ["binance", "bybit", "okx", "bingx"] as const;
+export type ExchangeId = (typeof EXCHANGE_IDS)[number];
 
 export interface BalanceLine {
   free: number;

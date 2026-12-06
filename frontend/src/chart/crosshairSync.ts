@@ -1,3 +1,5 @@
+import { createCoalescedTask } from "@tradingview/lwc-toolkit/scheduling/coalesced-task";
+
 export interface SharedCrosshair {
   timestamp: number;
   price?: number;
@@ -12,15 +14,18 @@ type Listener = (event: CrosshairEvent) => void;
 
 const listeners = new Set<Listener>();
 let current: CrosshairEvent = { position: null, source: "" };
-let frame = 0;
+
+/** One broadcast per animation frame, however many panels publish into it. */
+const flush = createCoalescedTask(
+  () => {
+    for (const listener of listeners) listener(current);
+  },
+  (callback) => window.requestAnimationFrame(callback),
+);
 
 export function publishCrosshair(position: SharedCrosshair | null, source: string): void {
   current = { position, source };
-  if (frame) return;
-  frame = window.requestAnimationFrame(() => {
-    frame = 0;
-    for (const listener of listeners) listener(current);
-  });
+  flush.schedule();
 }
 
 export function subscribeCrosshair(listener: Listener): () => void {
