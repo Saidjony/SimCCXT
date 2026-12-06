@@ -9,7 +9,7 @@ import type {
   ReplayState,
   ReplayWindow,
 } from "../types/protocol";
-import { applyCandleDelta, protectionSymbol } from "../types/protocol";
+import { EXCHANGE_IDS, applyCandleDelta, protectionSymbol } from "../types/protocol";
 import { CRITERIA } from "../trade/criteria";
 import { isTimeframe, type Timeframe } from "../market/timeframes";
 
@@ -48,12 +48,20 @@ export type NewDrawing =
 export interface CoinEntry {
   symbol: string;
   flagged: boolean;
+  /** Venue this coin was downloaded from. Kept per coin so changing the
+   *  picker (or adding a coin elsewhere) never re-downloads other coins. */
+  exchange: ExchangeId;
 }
 
 export interface MarketQuote {
   exchange: ExchangeId | null;
   last: number;
   error?: string;
+}
+
+/** One quote slot per coin AND venue: the same symbol may be watched twice. */
+export function quoteKey(exchange: ExchangeId, symbol: string): string {
+  return `${exchange}|${symbol}`;
 }
 
 function loadExchange(): ExchangeId {
@@ -76,11 +84,10 @@ function persistExchange(exchange: ExchangeId): void {
 
 const WATCHLIST_KEY = "simccxt.watchlist.v1";
 const EXCHANGE_KEY = "simccxt.exchange.v1";
-const EXCHANGE_IDS: ExchangeId[] = ["binance", "bybit", "okx"];
 const REPLAY_WINDOW_KEY = "simccxt.replay-window.v1";
 const TIMEFRAME_KEY = "simccxt.timeframe.v1";
 const DRAWINGS_KEY = "simccxt.drawings.v1";
-const DEFAULT_WATCHLIST: CoinEntry[] = [
+const DEFAULT_WATCHLIST: Array<{ symbol: string; flagged: boolean }> = [
   { symbol: "BTC/USDT", flagged: false },
   { symbol: "ETH/USDT", flagged: false },
   { symbol: "SOL/USDT", flagged: false },
@@ -176,6 +183,7 @@ export function normalizeSymbol(raw: string): string | null {
 }
 
 function loadWatchlist(): CoinEntry[] {
+  const fallback = loadExchange();
   try {
     const raw = window.localStorage.getItem(WATCHLIST_KEY);
     if (raw) {
@@ -184,10 +192,15 @@ function loadWatchlist(): CoinEntry[] {
         const out: CoinEntry[] = [];
         for (const e of parsed) {
           if (e && typeof e === "object") {
-            const rec = e as { symbol?: unknown; flagged?: unknown };
+            const rec = e as { symbol?: unknown; flagged?: unknown; exchange?: unknown };
             const sym = normalizeSymbol(String(rec.symbol ?? ""));
             if (sym && !out.some((c) => c.symbol === sym)) {
-              out.push({ symbol: sym, flagged: Boolean(rec.flagged) });
+              // Watchlists written before per-coin venues have no `exchange`:
+              // assign the venue that was selected back then, not today's.
+              const exchange = EXCHANGE_IDS.includes(rec.exchange as ExchangeId)
+                ? (rec.exchange as ExchangeId)
+                : fallback;
+              out.push({ symbol: sym, flagged: Boolean(rec.flagged), exchange });
             }
           }
         }
@@ -197,7 +210,7 @@ function loadWatchlist(): CoinEntry[] {
   } catch {
     // private mode / corrupt data: fall through to defaults
   }
-  return DEFAULT_WATCHLIST.map((c) => ({ ...c }));
+  return DEFAULT_WATCHLIST.map((c) => ({ ...c, exchange: fallback }));
 }
 
 function persistWatchlist(list: CoinEntry[]): void {
@@ -775,6 +788,15 @@ export const store = {
   ): void {
     const selectedExchange = EXCHANGE_IDS.includes(exchange) ? exchange : state.exchange;
     const mergedFills = mergeFills(state.fills, fills);
+    // The active series is authoritative for the coin's venue: after an
+    // explicit venue switch (or a restored session) the watchlist row follows
+    // the data that was actually loaded, so a later click loads the same file.
+    const active = state.watchlist.find((coin) => coin.symbol === symbol);
+    const watchlist = active && active.exchange !== selectedExchange
+      ? state.watchlist.map((coin) =>
+          coin.symbol === symbol ? { ...coin, exchange: selectedExchange } : coin)
+      : state.watchlist;
+    if (watchlist !== state.watchlist) persistWatchlist(watchlist);
     // Coin switch: stash the active coin's drawings, pull in the incoming
     // coin's own set (empty if never drawn on). Same coin (replay reset,
     // reconnect, timeframe change): drawings stay untouched — they are
@@ -799,6 +821,7 @@ export const store = {
       error: null,
       drawings,
       drawingsBySymbol,
+      watchlist,
       // Risk-based sizing needs the venue's fee rates; keep the last known.
       feeRates: account.fees ?? state.feeRates,
       // A selection points into the stashed set: drop it when coins change.
@@ -874,16 +897,19 @@ export const store = {
   },
   applyMarketLookup(
     quotes: Array<{ symbol: string; exchange: ExchangeId; last: number }>,
-    failures: Array<{ symbol: string; error: string }>,
+    failures: Array<{ symbol: string; exchange: ExchangeId; error: string }>,
   ): void {
     const marketQuotes = { ...state.marketQuotes };
     for (const quote of quotes) {
       if (Number.isFinite(quote.last) && quote.last > 0) {
-        marketQuotes[quote.symbol] = { exchange: quote.exchange, last: quote.last };
+        marketQuotes[quoteKey(quote.exchange, quote.symbol)] = {
+          exchange: quote.exchange,
+          last: quote.last,
+        };
       }
     }
     for (const failure of failures) {
-      marketQuotes[failure.symbol] = {
+      marketQuotes[quoteKey(failure.exchange, failure.symbol)] = {
         exchange: null,
         last: 0,
         error: failure.error,
@@ -1073,11 +1099,13 @@ export const store = {
     }
     return null;
   },
-  /** Add a coin (already-normalized symbol). Returns null if dup/invalid. */
-  addCoin(raw: string): string | null {
+  /** Add a coin (already-normalized symbol) on the venue it resolved to.
+   *  Returns null if it is a duplicate or invalid. */
+  addCoin(raw: string, exchange: ExchangeId): string | null {
     const sym = normalizeSymbol(raw);
     if (!sym || state.watchlist.some((c) => c.symbol === sym)) return null;
-    const watchlist = [...state.watchlist, { symbol: sym, flagged: false }];
+    if (!EXCHANGE_IDS.includes(exchange)) return null;
+    const watchlist = [...state.watchlist, { symbol: sym, flagged: false, exchange }];
     set({ watchlist });
     persistWatchlist(watchlist);
     return sym;

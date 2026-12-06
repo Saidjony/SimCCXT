@@ -9,6 +9,7 @@ import { ChallengeCard } from "../components/ChallengeCard";
 import { OrderPanel } from "../components/OrderPanel";
 import { BottomTerminal } from "../components/Panels";
 import type { ExchangeId } from "../types/protocol";
+import { EXCHANGE_IDS } from "../types/protocol";
 import { subscribeSim, sendSim, warmMarketData } from "../websocket/connection";
 import { store } from "../state/store";
 
@@ -118,7 +119,10 @@ export function TradingTerminal(): JSX.Element {
   // the replay engine and fight the chart on screen.
   useEffect(() => {
     const state = getState();
-    warmMarketData(state.watchlist.map((coin) => coin.symbol));
+    warmMarketData(state.watchlist.map((coin) => ({
+      symbol: coin.symbol,
+      exchange: coin.exchange,
+    })));
   }, []);
 
   return (
@@ -136,9 +140,11 @@ export function TradingTerminal(): JSX.Element {
               subscribeSim(symbol, timeframe, next);
             }}
           >
-            <option value="binance">Binance</option>
-            <option value="bybit">Bybit</option>
-            <option value="okx">OKX</option>
+            {EXCHANGE_IDS.map((id) => (
+              <option key={id} value={id}>
+                {id === "okx" ? "OKX" : id === "bingx" ? "BingX" : id[0].toUpperCase() + id.slice(1)}
+              </option>
+            ))}
           </select>
         </label>
         <ConnBadge />
@@ -146,15 +152,14 @@ export function TradingTerminal(): JSX.Element {
         {serverNick && (
           <>
             <span className="nick-badge">вы: {serverNick}</span>
-            {/* Your own trades, in exactly the view other participants see.
-                New tab on purpose: in-place navigation would close this
-                socket and the diary needs a live (or parked) session. */}
+            {/* Same tab on purpose: the terminal unloads, the server parks the
+                session, and "← к терминалу" re-attaches that exact session.
+                A second tab would share the token while the first socket is
+                still live, so returning stole it and started a fresh one. */}
             <a
               className="btn b-dim"
               href={`?trader=${encodeURIComponent(serverNick)}`}
-              target="_blank"
-              rel="noopener"
-              title="Открыть свой дневник сделок в новой вкладке"
+              title="Открыть свой дневник сделок"
             >
               Мои сделки
             </a>

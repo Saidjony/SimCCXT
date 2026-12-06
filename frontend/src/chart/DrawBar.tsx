@@ -126,8 +126,8 @@ interface DrawBarProps {
 }
 
 /**
- * Drawing toolbar docked vertically on the chart's left edge, TradingView
- * style. Icon-only buttons: the drawing tools, then magnet and screenshot.
+ * Drawing toolbar docked horizontally in the chart's top-right corner.
+ * Icon-only buttons: the drawing tools, then magnet and screenshot.
  */
 export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps): JSX.Element {
   const tool = useSim((s) => s.tool);

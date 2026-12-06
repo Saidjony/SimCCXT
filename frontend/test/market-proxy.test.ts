@@ -3,7 +3,7 @@
 // klines page. No DOM, no network — `fetch` is stubbed.
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { downloadBars, downloadTicker, proxyKlineUrl, proxyTickerUrl, RateLimitedError } from "../src/market/exchanges.ts";
+import { downloadBars, downloadTicker, proxyKlineUrl, proxyTickerUrl, RateLimitedError, resolveExchange } from "../src/market/exchanges.ts";
 import { apiUrl, wsUrl } from "../src/websocket/origins.ts";
 
 const ORIGIN = "http://127.0.0.1:19010";
@@ -50,6 +50,101 @@ describe("market fallback proxy", () => {
       url,
       "http://127.0.0.1:19010/api/market/klines?exchange=binance&symbol=BTC%2FUSDT&start_ms=1000&end_ms=2000&limit=1000",
     );
+  });
+
+  it("downloads BingX bars with a hyphen pair and parses its data array", async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      assert.ok(url.startsWith("https://open-api.bingx.com/"));
+      assert.match(url, /symbol=BTC-USDT/);
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: [[1_700_000_000_000, "100.0", "101.0", "99.0", "100.5", "10.0", 0, "0"]],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "bingx",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+    });
+
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0][4], 100.5);
+    // 2023 is older than BingX's 24 h cut-off: the history endpoint is used.
+    assert.ok(calls[0].includes("/openApi/market/his/v1/kline?"));
+  });
+
+  it("reads a BingX watchlist quote", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ code: 0, data: [{ symbol: "BTC-USDT", price: "123.45" }] }),
+        { status: 200 },
+      )) as typeof fetch;
+    assert.equal(await downloadTicker("bingx", "BTC/USDT"), 123.45);
+  });
+
+  it("resolves a new coin on the selected venue, then the rest of the ladder", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      // The server fallback is not available in this test: a direct miss is a
+      // miss for that venue.
+      if (url.includes("127.0.0.1")) throw new TypeError("proxy offline");
+      if (url.includes("api.binance.com")) {
+        return new Response(JSON.stringify({ code: -1121, msg: "Invalid symbol" }), { status: 200 });
+      }
+      if (url.includes("api.bybit.com")) {
+        return new Response(JSON.stringify({ retCode: 10001, retMsg: "params error" }), { status: 200 });
+      }
+      if (url.includes("okx.com")) {
+        return new Response(JSON.stringify({ code: "0", data: [{ last: "5.0" }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: [{ price: "6.0" }] }), { status: 200 });
+    }) as typeof fetch;
+
+    assert.equal(await resolveExchange("XYZ/USDT", "binance"), "okx");
+    // Selected venue first, then the rest in order; BingX is never asked once
+    // OKX answered.
+    assert.ok(calls[0].includes("api.binance.com"));
+    assert.ok(calls.some((url) => url.includes("api.bybit.com")));
+    assert.ok(calls.some((url) => url.includes("okx.com")));
+    assert.ok(!calls.some((url) => url.includes("bingx.com")));
+  });
+
+  it("walks OKX history backwards, page by page", async () => {
+    const step = 300_000;
+    const end = 200 * step;
+    const afterCalls: number[] = [];
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = new URL(String(input));
+      const after = Number(url.searchParams.get("after"));
+      afterCalls.push(after);
+      // OKX returns bars immediately OLDER than `after`, newest first.
+      const data = Array.from({ length: 100 }, (_, i) => {
+        const ts = after - (i + 1) * step;
+        return [String(ts), "100", "101", "99", "100.5", "10"];
+      }).filter((row) => Number(row[0]) >= 0);
+      return new Response(JSON.stringify({ code: "0", data }), { status: 200 });
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "okx",
+      symbol: "BTC/USDT",
+      startMs: 0,
+      endMs: end,
+    });
+
+    assert.equal(rows.length, 200);
+    assert.equal(rows[0][0], 0);
+    assert.equal(rows[rows.length - 1][0], end - step);
+    assert.deepEqual(afterCalls, [end, 100 * step]);
   });
 
   it("retries through the server when the venue is unreachable", async () => {

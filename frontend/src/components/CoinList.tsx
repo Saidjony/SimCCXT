@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { getState, normalizeSymbol, store, useSim } from "../state/store";
+import { getState, normalizeSymbol, quoteKey, store, useSim } from "../state/store";
 import type { CoinEntry, MarketQuote } from "../state/store";
 import { subscribeSim, warmMarketData } from "../websocket/connection";
 import { evictSeries } from "../market/provider";
+import { resolveExchange } from "../market/exchanges";
 
 /** Outline/filled flag: the "pinned" marker for a watchlist coin. */
 function FlagIcon({ filled }: { filled: boolean }): JSX.Element {
@@ -96,45 +97,69 @@ export function CoinList(): JSX.Element {
   const collapsed = useSim((s) => s.collapsedMarket);
   const [input, setInput] = useState("");
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [resolving, setResolving] = useState(false);
 
   const switchTo = (sym: string): void => {
     if (sym === symbol) return;
-    subscribeSim(sym, timeframe, exchange);
+    const coin = getState().watchlist.find((entry) => entry.symbol === sym);
+    if (!coin) return;
+    // Each row remembers the venue its bars came from: clicking it must read
+    // that same cache/file, not whatever the picker happens to say now.
+    store.setExchange(coin.exchange);
+    subscribeSim(sym, timeframe, coin.exchange);
   };
 
   const remove = (sym: string): void => {
     const wasActive = sym === symbol;
+    const coin = getState().watchlist.find((entry) => entry.symbol === sym);
     // Nothing for a removed coin may stay around: drop its in-memory series,
     // its OPFS file and its manifest entry, so it can't come back from a stale
     // cache later and doesn't keep holding browser quota. Use the venue its
     // data was fetched from.
-    void evictSeries(getState().exchange, sym);
+    if (coin) void evictSeries(coin.exchange, sym);
     store.removeCoin(sym);
     // Removing the coin on screen: jump to the first remaining one.
     if (wasActive) {
       const next = getState().watchlist[0];
       if (next) {
-        subscribeSim(next.symbol, getState().timeframe, getState().exchange);
+        store.setExchange(next.exchange);
+        subscribeSim(next.symbol, getState().timeframe, next.exchange);
       }
     }
   };
 
-  const add = (): void => {
+  const add = async (): Promise<void> => {
     const norm = normalizeSymbol(input);
     if (!norm) {
       setFormErr("формат: BASE/QUOTE, напр. DOGE/USDT");
       return;
     }
-    if (store.addCoin(norm) === null) {
+    if (getState().watchlist.some((entry) => entry.symbol === norm)) {
       setFormErr("такая монета уже в списке");
       return;
     }
     setFormErr(null);
-    setInput("");
-    // Warm the new coin in the background (5m only; 1h/1d are aggregated
-    // locally). The chart on screen keeps playing: switching the engine away
-    // and back to "preload" a coin would reset the replay clock for nothing.
-    warmMarketData([norm]);
+    setResolving(true);
+    try {
+      // Resolve ONLY the new symbol. Existing rows keep their venue and their
+      // downloaded files, even when the picker is on a venue that lacks it.
+      const target = await resolveExchange(norm, exchange);
+      if (!target) {
+        setFormErr(`${norm} не найдена ни на одной бирже`);
+        return;
+      }
+      if (store.addCoin(norm, target) === null) {
+        setFormErr("такая монета уже в списке");
+        return;
+      }
+      setInput("");
+      // Warm the new coin in the background (5m only; 1h/1d are aggregated
+      // locally). The chart on screen keeps playing: switching the engine away
+      // and back to "preload" a coin would reset the replay clock for nothing.
+      warmMarketData([{ symbol: norm, exchange: target }]);
+    } finally {
+      setResolving(false);
+    }
   };
 
   const flagged = watchlist.filter((c) => c.flagged);
@@ -146,7 +171,7 @@ export function CoinList(): JSX.Element {
     // stand still instead of looking like they are replaying too.
     const quote = active && lastPrice > 0
       ? { exchange, last: lastPrice }
-      : marketQuotes[c.symbol];
+      : marketQuotes[quoteKey(c.exchange, c.symbol)];
     return (
       <CoinRow
         key={c.symbol}
@@ -198,13 +223,20 @@ export function CoinList(): JSX.Element {
             setFormErr(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") add();
+            if (e.key === "Enter") void add();
           }}
+          disabled={resolving}
         />
-        <button className="btn b-acc" onClick={add} title="добавить монету">
-          +
+        <button
+          className="btn b-acc"
+          onClick={() => void add()}
+          title="добавить монету"
+          disabled={resolving}
+        >
+          {resolving ? "…" : "+"}
         </button>
       </div>
+      {resolving && <div className="status">ищу биржу для {input.trim().toUpperCase()}…</div>}
       {formErr && <div className="err">{formErr}</div>}
       <div className="status">
         {symbol} · last{" "}

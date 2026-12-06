@@ -2,8 +2,9 @@ import { useEffect } from "react";
 import { TradingTerminal } from "./TradingTerminal";
 import { TraderDiary } from "../components/TraderDiary";
 import { lookupMarketsSim, warmMarketData } from "../websocket/connection";
-import { getState, useSim } from "../state/store";
+import { getState, quoteKey, useSim } from "../state/store";
 import { traderFromSearch } from "../trade/diary";
+import { useGlobalReplayHotkeys } from "./useGlobalReplayHotkeys";
 
 /**
  * Background market-data loader.
@@ -20,35 +21,39 @@ import { traderFromSearch } from "../trade/diary";
  */
 export function useBackgroundPreload(): void {
   const status = useSim((s) => s.status);
-  const symbols = useSim((s) => s.watchlist.map((coin) => coin.symbol).join("|"));
-  const exchange = useSim((s) => s.exchange);
+  // Include each coin's venue: switching the picker changes the active venue,
+  // not the series every row already owns.
+  const targets = useSim((s) => s.watchlist.map((coin) => `${coin.exchange}|${coin.symbol}`).join("|"));
   const startMs = useSim((s) => s.replayWindow.start_ms);
   const endMs = useSim((s) => s.replayWindow.end_ms);
 
   useEffect(() => {
-    if (status !== "open" || symbols.length === 0) return;
+    if (status !== "open" || targets.length === 0) return;
     // Debounced: adding coins in a row must not queue one download per keystroke.
     const timer = window.setTimeout(() => {
-      warmMarketData(getState().watchlist.map((coin) => coin.symbol));
+      warmMarketData(getState().watchlist.map((coin) => ({
+        symbol: coin.symbol,
+        exchange: coin.exchange,
+      })));
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [status, symbols, startMs, endMs]);
+  }, [status, targets, startMs, endMs]);
 
   // Fill the watchlist price ONCE per coin and venue. A periodic refresh made
   // every unselected coin's price move while one chart was replaying, which
   // looked like the replay was running for the whole watchlist. From then on
   // only the selected coin updates: its row shows the replay price.
   useEffect(() => {
-    if (status !== "open" || symbols.length === 0) return;
+    if (status !== "open" || targets.length === 0) return;
     const state = getState();
     const missing = state.watchlist
-      .map((coin) => coin.symbol)
-      .filter((symbol) => {
-        const quote = state.marketQuotes[symbol];
-        return !quote || quote.exchange !== state.exchange;
-      });
-    if (missing.length > 0) lookupMarketsSim(missing, state.exchange);
-  }, [status, symbols, exchange]);
+      .filter((coin) => {
+        const quote = state.marketQuotes[quoteKey(coin.exchange, coin.symbol)];
+        return !quote || quote.exchange !== coin.exchange;
+      })
+      .map((coin) => ({ symbol: coin.symbol, exchange: coin.exchange }));
+    if (missing.length > 0) lookupMarketsSim(missing);
+  }, [status, targets]);
 }
 
 /**
@@ -58,6 +63,11 @@ export function useBackgroundPreload(): void {
  * `Terminal` so hooks are never called conditionally here.
  */
 export function App(): JSX.Element {
+  // Replay hotkeys belong to the page, not to the chart component: they keep
+  // working when the terminal is scrolled, when a sidebar button has focus and
+  // when a read-only page is open. The hook itself is inert without a local
+  // engine, so the diary page is not hijacked.
+  useGlobalReplayHotkeys();
   const trader = traderFromSearch(window.location.search);
   if (trader) return <TraderDiary nick={trader} />;
   return <Terminal />;

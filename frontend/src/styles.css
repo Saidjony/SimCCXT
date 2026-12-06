@@ -306,19 +306,18 @@ td, th { padding: 3px 4px; }
 .coin-ohlc { font-size: 12px; font-variant-numeric: tabular-nums; margin-top: 2px; }
 .coin-status { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .chart-tools { position: absolute; bottom: 14px; right: 14px; z-index: 6; display: flex; gap: 6px; }
-/* Drawing toolbar docked vertically on the chart's left edge, TradingView style. */
+/* Drawing toolbar docked horizontally in the chart's TOP-RIGHT corner. */
 .drawbar {
-  position: absolute; top: 50%; left: 12px; z-index: 6;
-  transform: translateY(-50%);
-  display: flex; flex-direction: column; gap: 3px;
-  max-height: calc(100% - 6px); overflow-y: auto;
+  position: absolute; top: 8px; right: 12px; left: auto; z-index: 6;
+  display: flex; flex-direction: row; align-items: center; gap: 3px;
+  max-width: calc(100% - 24px); overflow-x: auto;
   background: rgba(11, 14, 19, 0.72); border: 1px solid var(--line);
-  border-radius: 10px; padding: 6px;
+  border-radius: 10px; padding: 5px;
   scrollbar-width: thin; scrollbar-color: var(--line) transparent;
 }
-.drawbar::-webkit-scrollbar { width: 4px; }
+.drawbar::-webkit-scrollbar { height: 4px; }
 .drawbar::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
-.drawbar-sep { height: 1px; background: var(--line); margin: 1px 2px; flex: 0 0 auto; }
+.drawbar-sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; flex: 0 0 auto; }
 .tool-btn {
   background: transparent; border: 1px solid transparent; color: var(--muted);
   border-radius: 7px; padding: 3px; cursor: pointer; line-height: 0;

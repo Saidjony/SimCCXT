@@ -422,13 +422,14 @@ export function hasSeriesInMemory(exchange: ExchangeId, symbol: string): boolean
 }
 
 /**
- * Download every series in `symbols` for the given window, one symbol at a
- * time. Already-cached coins resolve from disk instantly, so this is cheap and
+ * Download every series in `targets` for the given window, one at a time.
+ * Each target carries its own venue: the watchlist may mix Binance, Bybit,
+ * OKX and BingX coins, and switching the picker must not move the others.
+ * Already-cached coins resolve from disk instantly, so this is cheap and
  * idempotent; the caller decides which coins still need it.
  */
 export async function prefetchSeries(
-  symbols: readonly string[],
-  exchange: ExchangeId,
+  targets: readonly { symbol: string; exchange: ExchangeId }[],
   startMs: number,
   endMs: number,
   hooks: {
@@ -438,15 +439,15 @@ export async function prefetchSeries(
   } = {},
 ): Promise<string[]> {
   const failed: string[] = [];
-  for (const symbol of symbols) {
+  for (const target of targets) {
     if (hooks.shouldStop?.()) break;
-    hooks.onStart?.(symbol);
+    hooks.onStart?.(target.symbol);
     try {
-      await loadBaseBars(exchange, symbol, startMs, endMs);
-      hooks.onDone?.(symbol, false);
+      await loadBaseBars(target.exchange, target.symbol, startMs, endMs);
+      hooks.onDone?.(target.symbol, false);
     } catch {
-      failed.push(symbol);
-      hooks.onDone?.(symbol, true);
+      failed.push(target.symbol);
+      hooks.onDone?.(target.symbol, true);
     }
   }
   return failed;

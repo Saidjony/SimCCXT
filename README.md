@@ -7,7 +7,7 @@
 simccxt is not a backtester. It *is* an exchange: it owns the market, time,
 balances, orders, executions, positions, funding, leverage, liquidation and
 fees, and speaks the CCXT interface. A strategy cannot tell whether it is
-connected to Binance, Bybit, OKX or the simulator.
+connected to Binance, Bybit, OKX, BingX or the simulator.
 
 ```rust
 use simccxt::Exchange;
