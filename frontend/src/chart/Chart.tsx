@@ -24,6 +24,7 @@ import type { Drawing, Tool } from "../state/store";
 import { criterionLabel } from "../trade/criteria";
 import {
   fillChronology,
+  formatChangePct,
   formatPriceValue,
   invertTime,
   nearestCandleTime,
@@ -404,10 +405,14 @@ export function Chart(): JSX.Element {
         | undefined;
       if (data && typeof data.close === "number" && typeof data.open === "number") {
         const up = data.close >= data.open;
+        const high = data.high ?? 0;
+        const low = data.low ?? 0;
         setHover({
           text:
-            "O " + formatPriceValue(data.open) + "  H " + formatPriceValue(data.high ?? 0) +
-            "  L " + formatPriceValue(data.low ?? 0) + "  C " + formatPriceValue(data.close),
+            "O " + formatPriceValue(data.open) + "  H " + formatPriceValue(high) +
+            "  L " + formatPriceValue(low) + "  C " + formatPriceValue(data.close) +
+            "  (O/C " + formatChangePct(data.open, data.close) +
+            " · H/L " + formatChangePct(low, high) + ")",
           up,
         });
       } else {

@@ -344,6 +344,17 @@ export function formatPriceValue(value: number): string {
   return value.toFixed(decimals);
 }
 
+/**
+ * Signed percent change from `from` to `to` ("+1.50%" / "-0.25%"), as shown
+ * next to a bar's OHLC: O/C is open→close, H/L is low→high (the bar's range).
+ * "—" when there is no usable base price.
+ */
+export function formatChangePct(from: number, to: number): string {
+  if (!(from > 0) || !Number.isFinite(to)) return "—";
+  const pct = ((to - from) / from) * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
+}
+
 /** Russian plural for "bar" (chart hint uses timeframe bars). */
 export function barWord(n: number): string {
   const m10 = n % 10;
