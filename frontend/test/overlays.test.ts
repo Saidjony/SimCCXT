@@ -12,6 +12,7 @@ import {
   formatChangePct,
   formatCompactUsdt,
   formatPriceValue,
+  formatRangePct,
   formatRuler,
   invertTime,
   nearestCandleTime,
@@ -385,6 +386,19 @@ describe("formatChangePct", () => {
     assert.equal(formatChangePct(0, 10), "—");
     assert.equal(formatChangePct(-5, 10), "—");
     assert.equal(formatChangePct(100, Number.NaN), "—");
+  });
+});
+
+describe("formatRangePct", () => {
+  it("signs the range by the bar direction, like O/C", () => {
+    assert.equal(formatRangePct(99, 102, true), "+3.03%");
+    assert.equal(formatRangePct(99, 102, false), "-3.03%");
+    assert.equal(formatRangePct(100, 100, false), "-0.00%");
+  });
+
+  it("shows a placeholder without a usable low", () => {
+    assert.equal(formatRangePct(0, 10, true), "—");
+    assert.equal(formatRangePct(100, Number.NaN, true), "—");
   });
 });
 

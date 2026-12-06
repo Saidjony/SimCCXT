@@ -26,6 +26,7 @@ import {
   fillChronology,
   formatChangePct,
   formatPriceValue,
+  formatRangePct,
   invertTime,
   nearestCandleTime,
   positionDirection,
@@ -412,7 +413,7 @@ export function Chart(): JSX.Element {
             "O " + formatPriceValue(data.open) + "  H " + formatPriceValue(high) +
             "  L " + formatPriceValue(low) + "  C " + formatPriceValue(data.close) +
             "  (O/C " + formatChangePct(data.open, data.close) +
-            " · H/L " + formatChangePct(low, high) + ")",
+            " · H/L " + formatRangePct(low, high, up) + ")",
           up,
         });
       } else {

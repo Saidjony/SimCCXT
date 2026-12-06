@@ -355,6 +355,17 @@ export function formatChangePct(from: number, to: number): string {
   return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
 }
 
+/**
+ * The bar's range percent (low→high) signed by the bar's own direction, so
+ * H/L reads in the same colours as O/C: a down bar shows "-0.15%", not a
+ * misleading "+0.15%". "—" without a usable low.
+ */
+export function formatRangePct(low: number, high: number, up: boolean): string {
+  if (!(low > 0) || !Number.isFinite(high)) return "—";
+  const pct = ((high - low) / low) * 100;
+  return `${up ? "+" : "-"}${pct.toFixed(2)}%`;
+}
+
 /** Russian plural for "bar" (chart hint uses timeframe bars). */
 export function barWord(n: number): string {
   const m10 = n % 10;
