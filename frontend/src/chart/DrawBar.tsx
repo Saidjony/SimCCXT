@@ -131,6 +131,7 @@ interface DrawBarProps {
  */
 export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps): JSX.Element {
   const tool = useSim((s) => s.tool);
+  const symbol = useSim((s) => s.symbol);
   /** Trash is armed by the first click and fires on the second. */
   const [armed, setArmed] = useState(false);
 
@@ -145,17 +146,21 @@ export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps):
     store.setTool(tool === t ? "none" : t);
   };
 
-  const wipe = (): void => {
+  /**
+   * Trash deletes the coin's TRADES only — the drawings stay on the chart.
+   * (Removing a coin from the watchlist is the full purge; see CoinList.)
+   */
+  const deleteTrades = (): void => {
     if (!armed) {
       setArmed(true);
       return;
     }
     setArmed(false);
-    store.resetSymbolData();
+    store.deleteSymbolTrades(symbol);
     // The chart's store is only one copy: the WASM engine and the server's
-    // mirrored ledger (the diary) must forget the coin too, or a refresh
+    // mirrored ledger (the diary) must forget the trades too, or a refresh
     // brings every deleted trade back.
-    clearLocalSymbol();
+    clearLocalSymbol(symbol);
   };
 
   return (
@@ -173,9 +178,9 @@ export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps):
       <button
         className={"tool-btn danger" + (armed ? " armed" : "")}
         title={armed
-          ? "Нажмите ещё раз: удалить все сделки и рисунки этой монеты"
-          : "Удалить всё по монете: рисунки, сделки, результаты"}
-        onClick={wipe}
+          ? "Нажмите ещё раз: все сделки этой монеты будут удалены"
+          : "Удалить сделки этой монеты (рисунки останутся)"}
+        onClick={deleteTrades}
       >
         <TrashIcon />
       </button>

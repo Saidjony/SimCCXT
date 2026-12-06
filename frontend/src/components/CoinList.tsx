@@ -4,6 +4,7 @@ import type { CoinEntry, MarketQuote } from "../state/store";
 import { subscribeSim, warmMarketData } from "../websocket/connection";
 import { evictSeries } from "../market/provider";
 import { resolveExchange } from "../market/exchanges";
+import { clearLocalSymbol } from "../replay/localEngine";
 
 /** Outline/filled flag: the "pinned" marker for a watchlist coin. */
 function FlagIcon({ filled }: { filled: boolean }): JSX.Element {
@@ -112,11 +113,16 @@ export function CoinList(): JSX.Element {
   const remove = (sym: string): void => {
     const wasActive = sym === symbol;
     const coin = getState().watchlist.find((entry) => entry.symbol === sym);
-    // Nothing for a removed coin may stay around: drop its in-memory series,
-    // its OPFS file and its manifest entry, so it can't come back from a stale
-    // cache later and doesn't keep holding browser quota. Use the venue its
-    // data was fetched from.
+    // Removing a coin from the list forgets EVERYTHING about it: its cached
+    // series (in-memory, OPFS file and manifest entry, so it cannot come
+    // back from a stale cache later and doesn't keep holding browser quota —
+    // on the venue its data was fetched from), its drawings, results
+    // checklist, trades/statistics and quote, plus the engine's and the
+    // server mirror's copies of those trades. Re-adding the coin later
+    // starts from a clean slate.
     if (coin) void evictSeries(coin.exchange, sym);
+    store.purgeSymbolData(sym);
+    clearLocalSymbol(sym);
     store.removeCoin(sym);
     // Removing the coin on screen: jump to the first remaining one.
     if (wasActive) {

@@ -158,10 +158,10 @@ function keySymbol(key: string): string {
  * Delete every trace of `symbol` from the running engine and from the server's
  * mirrored ledger — the source the diary is reconstructed from.
  *
- * `store.resetSymbolData()` clears the browser's own copy. Without this the
- * WASM engine still held the fills and the server still held them in
- * `local_fills`, so a diary refresh (or the next full sync) brought every
- * "deleted" trade back.
+ * `store.deleteSymbolTrades()` / `store.purgeSymbolData()` clear the
+ * browser's own copy. Without this the WASM engine still held the fills and
+ * the server still held them in `local_fills`, so a diary refresh (or the
+ * next full sync) brought every "deleted" trade back.
  */
 export function clearLocalSymbol(symbol: string = getState().symbol): void {
   if (!symbol) return;
