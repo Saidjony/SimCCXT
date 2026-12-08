@@ -43,7 +43,6 @@ import {
   tradeHourHistogram,
   tradeRef,
 } from "../trade/diary";
-import { criterionLabel } from "../trade/criteria";
 import { drawingPadding, priceAxisFormat } from "../chart/overlays";
 import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
 import { DrawingEngine } from "../chart/primitives/engine";
@@ -72,19 +71,6 @@ function fmtExcursion(r: number | null, pct: number | null, sign: "+" | "−"): 
   if (r !== null && Number.isFinite(r)) return `${sign}${r.toFixed(1)}R`;
   if (pct !== null && Number.isFinite(pct)) return `${sign}${pct.toFixed(2)}%`;
   return "—";
-}
-
-/** Human label for a drawing kind in the diary's level lists. */
-function levelKind(drawing: Drawing): string {
-  switch (drawing.kind) {
-    case "ray": return "уровень";
-    case "zone": return "зона";
-    case "position": return "позиция";
-    case "note": return "заметка";
-    case "arrow": return "стрелка";
-    case "vline": return "барьер";
-    case "brush": return "ручка";
-  }
 }
 
 interface SortState {
@@ -612,43 +598,6 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
             }
             selectedRef={selectedRef}
           />
-
-          {selectedTrade && nearbyLevels.length > 0 && (
-            <div className="diary-note level-note">
-              Уровни рядом со сделкой:{" "}
-              {[...new Map(nearbyLevels.map((level) => [level.price, level])).values()]
-                .slice(0, 8)
-                .map((level) => `${fmtPrice(level.price)} (${levelKind(level.drawing)})`)
-                .join(" · ")}
-            </div>
-          )}
-
-          {(diary.criteria && Object.keys(diary.criteria).length > 0 || drawings.length > 0) && (
-            <div className="diary-meta">
-              <div className="lbl">Контекст графиков трейдера</div>
-              {diary.criteria && Object.keys(diary.criteria).length > 0 && (
-                <div className="diary-criteria">
-                  {Object.entries(diary.criteria).map(([key, ids]) => (
-                    <div key={key} className="diary-criteria-row">
-                      <span className="lbl">{key}:</span>
-                      {ids.map((id) => (
-                        <span key={id} className="chip">✓ {criterionLabel(id)}</span>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {drawings.length > 0 && (
-                <div className="diary-drawings">
-                  {drawings.map((d) => (
-                    <span key={d.id} className="chip">
-                      {levelKind(d)}: {d.title.slice(0, 48)}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
 
         </div>
 

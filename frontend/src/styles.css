@@ -473,7 +473,11 @@ td, th { padding: 3px 4px; }
 .chart-criteria-list .crit-row { padding: 5px 0; }
 
 /* --- Read-only trader diary (?trader=<nick>) --------------------------- */
-.diary-page { min-height: 100vh; padding: 14px 18px 40px; box-sizing: border-box; }
+/* The diary owns the whole viewport: only the trade log scrolls. */
+.diary-page {
+  height: 100vh; padding: 14px 18px 14px; box-sizing: border-box;
+  display: flex; flex-direction: column; overflow: hidden;
+}
 .diary-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .diary-back {
   color: var(--muted); text-decoration: none; font-size: 13px;
@@ -546,22 +550,29 @@ td, th { padding: 3px 4px; }
 /* Chart left, trade log right: the review is a chart with a compact list,
    not a table with a picture above it. */
 .diary-main {
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(400px, 520px);
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
 }
-.diary-chart-col { min-width: 0; }
+.diary-chart-col {
+  min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+}
 .diary-side {
-  min-width: 0;
-  max-height: clamp(480px, calc(100vh - 260px), 900px);
-  overflow-y: auto;
-  overflow-x: hidden;
+  min-width: 0; min-height: 0;
+  height: 100%;
+  overflow: hidden;
   display: flex; flex-direction: column; gap: 10px;
 }
 .diary-side .diary-table { margin-bottom: 0; }
 .diary-side .diary-table-scroll {
-  max-height: none; overflow: visible; margin-bottom: 0;
+  flex: 0 1 auto; min-height: 0;
+  max-height: 100%;
+  overflow-y: auto; overflow-x: hidden;
+  margin-bottom: 0;
 }
 .diary-side .duration-track { width: 36px; }
 /* Column widths for the trimmed log: time needs room for the bar, excursions
@@ -575,18 +586,19 @@ td, th { padding: 3px 4px; }
 .diary-side .diary-table thead th:nth-child(7) { width: 15%; }
 .diary-link { color: var(--accent); text-decoration: none; }
 .diary-link:hover { text-decoration: underline; }
-.diary-chart-wrap { position: relative; margin-bottom: 10px; }
+.diary-chart-wrap {
+  position: relative; margin-bottom: 0;
+  flex: 1 1 auto; min-height: 0;
+}
 .diary-chart {
-  /* The review is mostly the chart: grow it with the screen instead of a
-     fixed 420 px that left half the viewport to the tables. */
-  height: clamp(480px, calc(100vh - 260px), 900px);
+  /* Fill the room left by the compact header; the page itself never scrolls. */
+  height: 100%;
   width: 100%;
   background: var(--bg1); border: 1px solid var(--line); border-radius: 8px;
 }
-/* “Общая картина”: more room for the whole coin and its levels. */
-.diary-chart.diary-chart-overview { height: clamp(560px, calc(100vh - 180px), 1000px); }
+/* “Общая картина”: same box, just a wider time range and all levels. */
+.diary-chart.diary-chart-overview { height: 100%; }
 .diary-note.level-note { color: #e0af68; padding: 0 0 10px; }
-
 .diary-chart-wrap .diary-note {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   padding: 0; pointer-events: none;
@@ -626,14 +638,17 @@ td, th { padding: 3px 4px; }
   border-radius: 2px;
   background: var(--accent);
 }
-.diary-meta { margin: 0 0 14px; display: flex; flex-direction: column; gap: 6px; }
-.diary-criteria, .diary-drawings { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.diary-criteria-row { display: flex; align-items: center; gap: 5px; }
 @media (max-width: 1100px) {
-  /* Not enough room for a side log: stack it under the chart again. */
+  /* Not enough room for a side log: stack it under the chart again and let
+     the page scroll, since the viewport can no longer hold both. */
+  .diary-page { height: auto; min-height: 100vh; overflow: visible; }
   .diary-main { grid-template-columns: 1fr; }
-  .diary-side { max-height: none; overflow: visible; }
-  .diary-side .diary-table-scroll { max-height: 360px; overflow-y: auto; }
+  .diary-chart-wrap { flex: none; }
+  .diary-chart, .diary-chart.diary-chart-overview { height: clamp(420px, 60vh, 640px); }
+  .diary-side { height: auto; overflow: visible; }
+  .diary-side .diary-table-scroll {
+    flex: none; max-height: 360px; overflow-y: auto;
+  }
 }
 @media (max-width: 720px) {
   .toprow { height: auto; min-height: 0; flex-direction: column; }
