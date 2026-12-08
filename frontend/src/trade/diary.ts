@@ -62,17 +62,11 @@ export function fmtChartTime(ms: number): string {
  * dropped ("5м", not "5м 0с"). Never negative — a broken/absent stamp reads
  * "—" instead of a made-up duration.
  */
-export function fmtDuration(entryMs: number, exitMs: number): string {
-  if (
-    !Number.isFinite(entryMs) ||
-    !Number.isFinite(exitMs) ||
-    entryMs <= 0 ||
-    exitMs < entryMs
-  ) {
-    return "—";
-  }
+/** Human duration from a millisecond span ("7ч 40м"). */
+export function fmtSpan(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
   // Round to whole seconds first, so 59.7 s reads "1м" rather than "59с".
-  const total = Math.round((exitMs - entryMs) / 1000);
+  const total = Math.round(ms / 1000);
   if (total < 1) return "<1с";
   const d = Math.floor(total / 86_400);
   const h = Math.floor((total % 86_400) / 3_600);
@@ -82,6 +76,49 @@ export function fmtDuration(entryMs: number, exitMs: number): string {
   if (h > 0) return m > 0 ? `${h}ч ${m}м` : `${h}ч`;
   if (m > 0) return s > 0 ? `${m}м ${s}с` : `${m}м`;
   return `${s}с`;
+}
+
+export function fmtDuration(entryMs: number, exitMs: number): string {
+  if (
+    !Number.isFinite(entryMs) ||
+    !Number.isFinite(exitMs) ||
+    entryMs <= 0 ||
+    exitMs < entryMs
+  ) {
+    return "—";
+  }
+  return fmtSpan(exitMs - entryMs);
+}
+
+/** Holding-time summary over the closed trades (invalid spans are ignored). */
+export interface DiaryTimeStats {
+  count: number;
+  total_ms: number;
+  avg_ms: number;
+  max_ms: number;
+  min_ms: number;
+}
+
+export function timeStats(trades: DiaryTrade[]): DiaryTimeStats {
+  let total = 0;
+  let count = 0;
+  let max = 0;
+  let min = Infinity;
+  for (const trade of trades) {
+    const span = trade.exit_time_ms - trade.entry_time_ms;
+    if (!Number.isFinite(span) || span < 0) continue;
+    total += span;
+    count += 1;
+    if (span > max) max = span;
+    if (span < min) min = span;
+  }
+  return {
+    count,
+    total_ms: count > 0 ? total : 0,
+    avg_ms: count > 0 ? total / count : 0,
+    max_ms: count > 0 ? max : 0,
+    min_ms: count > 0 ? min : 0,
+  };
 }
 
 /** Signed money with thousands separators (empty for non-finite). */

@@ -32,10 +32,12 @@ import {
   fmtMoney,
   fmtPnl,
   fmtPrice,
+  fmtSpan,
   markersOutsideCandles,
   overallR,
   parseDiaryDrawings,
   safeStats,
+  timeStats,
   tradeRef,
 } from "../trade/diary";
 import { criterionLabel } from "../trade/criteria";
@@ -458,6 +460,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
 
   const stats = safeStats(diary);
   const r = overallR(diary);
+  const time = timeStats(diary.trades ?? []);
 
   return (
     <div className="diary-page">
@@ -482,6 +485,26 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         <Stat label="Лучшая" value={fmtPnl(stats.best)} tone={stats.best} />
         <Stat label="Худшая" value={fmtPnl(stats.worst)} tone={stats.worst} />
         <Stat label="Ср. R" value={(stats.avg_r > 0 ? "+" : "") + stats.avg_r.toFixed(2)} tone={stats.avg_r} />
+        <Stat
+          label="Ср. время"
+          title="Среднее время сделки от входа до выхода"
+          value={time.count > 0 ? fmtSpan(time.avg_ms) : "—"}
+        />
+        <Stat
+          label="Макс. время"
+          title="Самая долгая сделка"
+          value={time.count > 0 ? fmtSpan(time.max_ms) : "—"}
+        />
+        <Stat
+          label="Мин. время"
+          title="Самая короткая сделка"
+          value={time.count > 0 ? fmtSpan(time.min_ms) : "—"}
+        />
+        <Stat
+          label="Всего"
+          title="Суммарное время, проведённое в закрытых сделках"
+          value={time.count > 0 ? fmtSpan(time.total_ms) : "—"}
+        />
       </div>
 
       <div className="diary-toolbar">
@@ -748,10 +771,10 @@ function sortLabel(sort: SortState, by: SortState["by"]): string {
   return sort.dir === "desc" ? "▼" : "▲";
 }
 
-function Stat({ label, value, tone }: { label: string; value: string; tone?: number }): JSX.Element {
+function Stat({ label, value, tone, title }: { label: string; value: string; tone?: number; title?: string }): JSX.Element {
   const cls = tone === undefined || tone === 0 ? "" : tone > 0 ? " pos" : " neg";
   return (
-    <div className="diary-stat">
+    <div className="diary-stat" title={title}>
       <span className="lbl">{label}</span>
       <strong className={cls.trim()}>{value}</strong>
     </div>

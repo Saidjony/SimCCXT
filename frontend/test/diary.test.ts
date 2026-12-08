@@ -15,10 +15,12 @@ import {
   fmtMoney,
   fmtPnl,
   fmtPrice,
+  fmtSpan,
   markersOutsideCandles,
   overallR,
   parseDiaryDrawings,
   safeStats,
+  timeStats,
   tradeRef,
   traderFromSearch,
 } from "../src/trade/diary.ts";
@@ -542,5 +544,37 @@ describe("executionForTrade", () => {
     assert.deepEqual(exec.protections, {});
     assert.deepEqual(exec.positions, []);
     assert.deepEqual(exec.orders, []);
+  });
+});
+
+describe("timeStats", () => {
+  it("summarizes average, longest, shortest and total holding time", () => {
+    const s = timeStats([
+      trade({ entry_time_ms: 1_000, exit_time_ms: 61_000 }), // 60s
+      trade({ entry_time_ms: 1_000, exit_time_ms: 121_000 }), // 120s
+      trade({ entry_time_ms: 1_000, exit_time_ms: 1_000 }), // 0s
+    ]);
+    assert.equal(s.count, 3);
+    assert.equal(s.total_ms, 180_000);
+    assert.equal(s.avg_ms, 60_000);
+    assert.equal(s.max_ms, 120_000);
+    assert.equal(s.min_ms, 0);
+  });
+
+  it("ignores reversed/non-finite spans and is empty-safe", () => {
+    const s = timeStats([trade({ entry_time_ms: 10_000, exit_time_ms: 5_000 })]);
+    assert.equal(s.count, 0);
+    assert.equal(s.total_ms, 0);
+    assert.equal(s.avg_ms, 0);
+    assert.equal(s.max_ms, 0);
+    assert.equal(s.min_ms, 0);
+    assert.equal(timeStats([]).count, 0);
+  });
+
+  it("fmtSpan formats a bare duration", () => {
+    assert.equal(fmtSpan(90_000), "1м 30с");
+    assert.equal(fmtSpan(0), "<1с");
+    assert.equal(fmtSpan(-1), "—");
+    assert.equal(fmtSpan(Number.NaN), "—");
   });
 });
