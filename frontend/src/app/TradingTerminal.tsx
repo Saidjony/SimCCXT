@@ -7,7 +7,6 @@ import { TopbarTools } from "./TopbarTools";
 import { CoinList } from "../components/CoinList";
 import { ChallengeCard } from "../components/ChallengeCard";
 import { OrderPanel } from "../components/OrderPanel";
-import { BottomTerminal } from "../components/Panels";
 import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS, formatMoney } from "../types/protocol";
 import { subscribeSim, sendSim, warmMarketData } from "../websocket/connection";
@@ -43,11 +42,10 @@ function BalanceBadge(): JSX.Element {
   return (
     <span
       className="topbar-balance"
-      title="Общий баланс счёта: свободные средства плюс позиции по текущим ценам"
+      title="Общий баланс счёта в USDT: свободные средства плюс позиции по текущим ценам"
     >
-      <span className="lbl">Общий баланс</span>
+      <span className="lbl">Баланс</span>
       <strong>{equity !== undefined && Number.isFinite(equity) ? formatMoney(equity) : "—"}</strong>
-      <span className="lbl">USDT</span>
     </span>
   );
 }
@@ -180,7 +178,9 @@ export function TradingTerminal(): JSX.Element {
           </select>
         </label>
         <ConnBadge />
-        {seriesLoading && <span className="lbl loading-note">{seriesLoading}</span>}
+        {seriesLoading && (
+          <span className="lbl loading-note" title={seriesLoading}>{seriesLoading}</span>
+        )}
         {serverNick && (
           <>
             <span className="nick-badge">вы: {serverNick}</span>
@@ -233,9 +233,6 @@ export function TradingTerminal(): JSX.Element {
           <ChallengeCard />
         </aside>
         )}
-      </div>
-      <div className="bottom">
-        <BottomTerminal />
       </div>
     </div>
   );
