@@ -486,23 +486,23 @@ td, th { padding: 3px 4px; }
 /* Partial candle coverage: some entry/exit markers fall outside the chart. */
 .diary-note.warn { color: #e0af68; padding: 6px 0 0; }
 .diary-stats {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
-  gap: 8px; margin-bottom: 14px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 6px; margin-bottom: 10px;
 }
 .diary-stat {
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-  padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
+  padding: 6px 9px; display: flex; flex-direction: column; gap: 2px;
 }
-.diary-stat strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+.diary-stat strong { font-size: 14px; font-variant-numeric: tabular-nums; }
 
 /* "When do I trade": a 24-hour histogram of entry hours (UTC). */
 .diary-activity {
   display: grid;
-  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: minmax(170px, 210px) minmax(0, 1fr);
+  gap: 14px;
   align-items: center;
-  margin-bottom: 14px;
-  padding: 12px 16px;
+  margin-bottom: 10px;
+  padding: 8px 14px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background:
@@ -511,7 +511,7 @@ td, th { padding: 3px 4px; }
 }
 .diary-activity-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .diary-activity-peak {
-  font-size: 22px; font-weight: 600; line-height: 1.15;
+  font-size: 19px; font-weight: 600; line-height: 1.15;
   color: var(--accent); font-variant-numeric: tabular-nums;
   text-shadow: 0 0 18px rgba(74, 158, 196, 0.35);
 }
@@ -519,7 +519,7 @@ td, th { padding: 3px 4px; }
 .diary-activity-chart { min-width: 0; }
 .activity-bars {
   display: flex; align-items: flex-end; gap: 3px;
-  height: 58px;
+  height: 42px;
 }
 .activity-bar {
   flex: 1 1 0; min-width: 0;
@@ -539,18 +539,21 @@ td, th { padding: 3px 4px; }
 .diary-symbols { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .diary-toolbar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 .diary-toolbar .diary-symbols { margin-bottom: 0; }
 .diary-link { color: var(--accent); text-decoration: none; }
 .diary-link:hover { text-decoration: underline; }
-.diary-chart-wrap { position: relative; margin-bottom: 14px; }
+.diary-chart-wrap { position: relative; margin-bottom: 10px; }
 .diary-chart {
-  height: 420px; width: 100%;
+  /* The review is mostly the chart: grow it with the screen instead of a
+     fixed 420 px that left half the viewport to the tables. */
+  height: clamp(480px, calc(100vh - 260px), 900px);
+  width: 100%;
   background: var(--bg1); border: 1px solid var(--line); border-radius: 8px;
 }
 /* “Общая картина”: more room for the whole coin and its levels. */
-.diary-chart.diary-chart-overview { height: 560px; }
+.diary-chart.diary-chart-overview { height: clamp(560px, calc(100vh - 180px), 1000px); }
 .diary-note.level-note { color: #e0af68; padding: 0 0 10px; }
 
 .diary-chart-wrap .diary-note {
