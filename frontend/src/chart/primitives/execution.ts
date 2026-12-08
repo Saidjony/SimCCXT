@@ -8,6 +8,7 @@ import { LineStyle } from "@tradingview/lwc-toolkit/line-style";
 import type { CanvasRenderingTarget2D } from "fancy-canvas";
 import {
   pairTradeFills,
+  priceAxisFormat,
   tradeBoxShape,
   tradeOutcome,
   tradeVisible,
@@ -54,7 +55,14 @@ function labelChip(scope: Scope, text: string, right: number, top: number, color
 }
 
 function fmtPrice(price: number): string {
-  return price.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (!Number.isFinite(price)) return "—";
+  // Tick size follows the price magnitude, so a 0.02 coin is not rounded to
+  // whole cents in the box labels ("0.02" named four different levels).
+  const precision = Math.max(2, priceAxisFormat(price).precision);
+  return price.toLocaleString("en-US", {
+    minimumFractionDigits: precision,
+    maximumFractionDigits: precision,
+  });
 }
 
 /** `LONG +2.40R` when the stop is known, `SHORT -1.20%` otherwise. */

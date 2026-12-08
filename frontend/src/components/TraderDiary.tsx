@@ -4,7 +4,6 @@ import {
   BarSeries,
   ColorType,
   CrosshairMode,
-  LineSeries,
   createChart,
   createSeriesMarkers,
 } from "lightweight-charts";
@@ -25,6 +24,7 @@ import {
   chartWindows,
   diaryMarkers,
   diarySymbols,
+  executionForTrade,
   fmtChartTime,
   fmtDuration,
   fmtMoney,
@@ -218,6 +218,27 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     }
     return nearbyLevels.map((level) => level.price);
   }, [overview, drawings, nearbyLevels, candles]);
+
+  /**
+   * The clicked trade's stop/target, so the red/green position box is fully on
+   * screen instead of being clipped at the price axis.
+   */
+  const boxPrices = useMemo(() => {
+    if (!selectedTrade) return [];
+    const prices: number[] = [];
+    if (Number.isFinite(selectedTrade.stop_price ?? Number.NaN)) {
+      prices.push(selectedTrade.stop_price as number);
+    }
+    if (Number.isFinite(selectedTrade.take_price ?? Number.NaN)) {
+      prices.push(selectedTrade.take_price as number);
+    }
+    return prices;
+  }, [selectedTrade]);
+
+  const chartPrices = useMemo(
+    () => (overview ? axisPrices : [...axisPrices, ...boxPrices]),
+    [overview, axisPrices, boxPrices],
+  );
 
   const sortedTrades = useMemo(() => {
     const rows = [...visibleTrades];
@@ -479,7 +500,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         symbol={activeSymbol}
         candles={candles}
         drawings={drawings}
-        nearPrices={axisPrices}
+        nearPrices={chartPrices}
         overview={overview}
         note={
           chartLoading
@@ -696,9 +717,9 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: num
 }
 
 /**
- * Bars + per-trade entry→exit segments + entry/exit arrows + the trader's own
- * levels. Own chart instance, no crosshair sync — a self-contained read-only
- * view. The drawing primitives are the SAME ones the terminal uses, so a ray
+ * Bars + entry/exit arrows + the trader's levels, plus the terminal's
+ * red/green position box for the selected trade. Own chart instance, no
+ * crosshair sync — a self-contained read-only view. The drawing primitives are the SAME ones the terminal uses, so a ray
  * or a zone looks exactly as the trader drew it.
  */
 function DiaryChart({
@@ -726,7 +747,6 @@ function DiaryChart({
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Bar"> | null>(null);
-  const lineSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
   const engineRef = useRef<DrawingEngine | null>(null);
   const candleTimesRef = useRef<number[]>([]);
   const nearPricesRef = useRef<number[]>([]);
@@ -791,12 +811,11 @@ function DiaryChart({
       chartRef.current = null;
       seriesRef.current = null;
       markersPluginRef.current = null;
-      lineSeriesRef.current = [];
       candleTimesRef.current = [];
     };
   }, []);
 
-  // Bars + levels + markers + per-trade entry→exit line segments.
+  // Bars + levels + the selected trade's box + markers.
   useEffect(() => {
     const chart = chartRef.current;
     const series = seriesRef.current;
@@ -823,16 +842,6 @@ function DiaryChart({
     if (lastCandle) {
       series.applyOptions({ priceFormat: { type: "price", ...priceAxisFormat(lastCandle[4]) } });
     }
-
-    // Drop previous segment lines.
-    for (const ls of lineSeriesRef.current) {
-      try {
-        chart.removeSeries(ls);
-      } catch {
-        /* already removed */
-      }
-    }
-    lineSeriesRef.current = [];
 
     const fitTo = (lo: number, hi: number) => {
       const pad = Math.max((hi - lo) * 0.15, 1_800_000);
@@ -868,36 +877,12 @@ function DiaryChart({
       }
     }
 
-    // Connect entry→exit ONLY for the selected trade. A segment per trade
-    // spans the whole chart and reads as a trendline, drowning the very markers
-    // the trader is looking for; on click it is the one thing that explains the
-    // move, so show it then.
-    const segments = selectedRef
-      ? trades.filter(
-          (t) =>
-            t.symbol === symbol &&
-            tradeRef(t) === selectedRef &&
-            times.length > 0 &&
-            t.entry_time_ms <= times[times.length - 1] &&
-            t.exit_time_ms >= times[0],
-        )
-      : [];
-    for (const t of segments) {
-      const color = t.pnl >= 0 ? "#3d9a50" : "#d46666";
-      const line = chart.addSeries(LineSeries, {
-        color,
-        lineWidth: 2,
-        lineStyle: 2, // dashed: it is a connection, not a market series
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      });
-      line.setData([
-        { time: Math.floor(t.entry_time_ms / 1000) as UTCTimestamp, value: t.entry_price },
-        { time: Math.floor(t.exit_time_ms / 1000) as UTCTimestamp, value: t.exit_price },
-      ]);
-      lineSeriesRef.current.push(line);
-    }
+    // Selected trade → the terminal's red/green position box (entry→exit with
+    // the risk/reward legs). Only the selected one: one box per trade would
+    // cover the whole-coin view and hide the candles.
+    engineRef.current?.setExecution(
+      !overview && selected && times.length > 0 ? executionForTrade(selected) : null,
+    );
 
     const markers: SeriesMarker<Time>[] = [];
     for (const m of diaryMarkers(trades, positions, symbol)) {

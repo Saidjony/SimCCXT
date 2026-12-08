@@ -7,6 +7,7 @@ import {
   chartWindows,
   diaryMarkers,
   diarySymbols,
+  executionForTrade,
   fmtChartTime,
   fmtDuration,
   fmtMoney,
@@ -20,7 +21,8 @@ import {
   traderFromSearch,
 } from "../src/trade/diary.ts";
 import type { CandleRow, DiaryData, DiaryPosition, DiaryTrade } from "../src/types/protocol.ts";
-import { apiBaseFrom } from "../src/types/protocol.ts";
+import { findProtection, apiBaseFrom } from "../src/types/protocol.ts";
+import { pairTradeFills } from "../src/chart/overlays.ts";
 
 describe("traderFromSearch", () => {
   it("reads and percent-decodes the nick", () => {
@@ -435,5 +437,60 @@ describe("parseDiaryDrawings", () => {
     assert.notEqual(out[0].id, out[1].id);
     assert.equal(out[0].color, "#4a9ec4");
     assert.equal(out[0].title, "ray");
+  });
+});
+
+describe("executionForTrade", () => {
+  const trade = {
+    symbol: "IDOL/USDT",
+    side: "long",
+    direction: "buy→sell",
+    qty: 100,
+    entry_price: 0.02,
+    exit_price: 0.022,
+    pnl: 0.2,
+    r: 2,
+    entry_time_ms: 1_000_000,
+    exit_time_ms: 1_600_000,
+    entry_fee: 0.01,
+    exit_fee: 0.01,
+    fee: 0.02,
+    stop_price: 0.019,
+    take_price: 0.024,
+    exit_reason: "take",
+    engine_id: "e1",
+    entry_order_id: "1",
+    exit_order_id: "2",
+  } as const;
+
+  it("long: buy entry, sell exit, one paired box", () => {
+    const exec = executionForTrade(trade);
+    assert.deepEqual(exec.fills.map((f) => f.side), ["buy", "sell"]);
+    const links = pairTradeFills(exec.fills, "IDOL/USDT");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].direction, "long");
+    assert.equal(links[0].entryPrice, 0.02);
+    assert.equal(links[0].exitPrice, 0.022);
+  });
+
+  it("keeps the planned stop/target under the key the primitive looks up", () => {
+    const exec = executionForTrade(trade);
+    const plan = findProtection(exec.protections, "IDOL/USDT", "1", 1_000_000);
+    assert.equal(plan?.stopPrice, 0.019);
+    assert.equal(plan?.takePrice, 0.024);
+  });
+
+  it("short: sell entry, buy exit", () => {
+    const exec = executionForTrade({ ...trade, side: "short", direction: "sell→buy" });
+    assert.deepEqual(exec.fills.map((f) => f.side), ["sell", "buy"]);
+    const links = pairTradeFills(exec.fills, "IDOL/USDT");
+    assert.equal(links[0].direction, "short");
+  });
+
+  it("no protections map when the trade had no plan", () => {
+    const exec = executionForTrade({ ...trade, stop_price: null, take_price: null });
+    assert.deepEqual(exec.protections, {});
+    assert.deepEqual(exec.positions, []);
+    assert.deepEqual(exec.orders, []);
   });
 });

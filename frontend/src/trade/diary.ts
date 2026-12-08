@@ -8,8 +8,10 @@ import type {
   DiaryPosition,
   DiaryStats,
   DiaryTrade,
+  FillLine,
 } from "../types/protocol";
 import type { Drawing } from "../state/store";
+import type { ExecutionData } from "../chart/primitives/engine";
 
 /** Nick from `?trader=...`, percent-decoded; null/empty → null (no diary). */
 export function traderFromSearch(search: string): string | null {
@@ -470,4 +472,55 @@ export function parseDiaryDrawings(
     }
   }
   return out;
+}
+
+/**
+ * The selected closed trade as the terminal's execution context, so the diary
+ * can draw the SAME red/green position box (entry→exit, stop and target legs)
+ * instead of a plain line. Only the chosen trade is converted: feeding every
+ * trade would cover the whole-coin view in rectangles and bury the candles.
+ */
+export function executionForTrade(t: DiaryTrade): ExecutionData {
+  const entrySide = t.side === "long" ? "buy" : "sell";
+  const exitSide = t.side === "long" ? "sell" : "buy";
+  const ref = tradeRef(t);
+  const fill = (
+    side: string,
+    price: number,
+    timestamp: number,
+    orderId: string,
+    fee: number,
+    tag: string,
+  ): FillLine => ({
+    id: `${ref}_${tag}`,
+    symbol: t.symbol,
+    side,
+    type: "market",
+    price,
+    amount: t.qty,
+    cost: price * t.qty,
+    fee,
+    orderId,
+    timestamp,
+    datetime: new Date(timestamp).toISOString(),
+    maker: false,
+    engine_id: t.engine_id,
+  });
+  const fills = [
+    fill(entrySide, t.entry_price, t.entry_time_ms, t.entry_order_id, t.entry_fee, "1"),
+    fill(exitSide, t.exit_price, t.exit_time_ms, t.exit_order_id, t.exit_fee, "2"),
+  ];
+  const stop = t.stop_price ?? null;
+  const take = t.take_price ?? null;
+  // The primitive looks protections up by this suffix (`symbol|order|ms`).
+  const protections = stop !== null || take !== null
+    ? { [`${t.symbol}|${t.entry_order_id}|${t.entry_time_ms}`]: { stopPrice: stop, takePrice: take } }
+    : {};
+  return {
+    fills,
+    positions: [],
+    orders: [],
+    symbol: t.symbol,
+    protections,
+  };
 }
