@@ -70,6 +70,7 @@ export function ChartWorkspace(): JSX.Element {
   const symbol = useSim((s) => s.symbol);
   const exchange = useSim((s) => s.exchange);
   const timeframe = useSim((s) => s.timeframe);
+  const seriesLoading = useSim((s) => s.seriesLoading);
   const [miniTimeframes, setMiniTimeframes] = useState(loadMiniTimeframes);
   const [layout, setLayout] = useState(loadLayout);
   const layoutRef = useRef(layout);
@@ -139,6 +140,9 @@ export function ChartWorkspace(): JSX.Element {
           <header className="chart-pane-head">
             <strong>Основной график</strong>
             <span className="chart-pane-symbol">{symbol}</span>
+            {seriesLoading && (
+              <span className="lbl loading-note" title={seriesLoading}>{seriesLoading}</span>
+            )}
             <select
               className="tf-select"
               aria-label="Таймфрейм верхнего графика"

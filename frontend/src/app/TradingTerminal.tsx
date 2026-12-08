@@ -38,14 +38,47 @@ function ConnBadge(): JSX.Element {
 /** Total account balance, kept in the topbar for when the side rail is hidden. */
 function BalanceBadge(): JSX.Element {
   const account = useSim((s) => s.account);
+  const serverNick = useSim((s) => s.serverNick);
+  const [fromServer, setFromServer] = useState<number | null>(null);
   const equity = account?.equity;
+
+  // The local engine needs bars before it can rebuild the account. Until that
+  // first snapshot the read-only trader card is the only place that already
+  // includes the mirrored trades, so the topbar is not stuck on "—".
+  useEffect(() => {
+    if (equity !== undefined && Number.isFinite(equity)) {
+      setFromServer(null);
+      return;
+    }
+    if (!serverNick) return;
+    let alive = true;
+    const load = async (): Promise<void> => {
+      try {
+        const res = await fetch(`/api/trader/${encodeURIComponent(serverNick)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const body: unknown = await res.json();
+        const value = (body as { equity?: unknown }).equity;
+        if (alive && typeof value === "number" && Number.isFinite(value)) setFromServer(value);
+      } catch {
+        // Keep the last known value; the local engine will replace it.
+      }
+    };
+    void load();
+    const timer = window.setInterval(load, 10000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [serverNick, equity]);
+
+  const shown = equity !== undefined && Number.isFinite(equity) ? equity : fromServer;
   return (
     <span
       className="topbar-balance"
       title="Общий баланс счёта в USDT: свободные средства плюс позиции по текущим ценам"
     >
       <span className="lbl">Баланс</span>
-      <strong>{equity !== undefined && Number.isFinite(equity) ? formatMoney(equity) : "—"}</strong>
+      <strong>{shown != null && Number.isFinite(shown) ? formatMoney(shown) : "—"}</strong>
     </span>
   );
 }
@@ -89,7 +122,6 @@ export function TradingTerminal(): JSX.Element {
   const symbol = useSim((s) => s.symbol);
   const timeframe = useSim((s) => s.timeframe);
   const exchange = useSim((s) => s.exchange);
-  const seriesLoading = useSim((s) => s.seriesLoading);
 
   // Resizable side rail width (px), persisted across reloads.
   const [sideHidden, setSideHidden] = useState<boolean>(() => {
@@ -178,9 +210,6 @@ export function TradingTerminal(): JSX.Element {
           </select>
         </label>
         <ConnBadge />
-        {seriesLoading && (
-          <span className="lbl loading-note" title={seriesLoading}>{seriesLoading}</span>
-        )}
         {serverNick && (
           <>
             <span className="nick-badge">вы: {serverNick}</span>

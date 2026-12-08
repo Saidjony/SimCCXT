@@ -659,7 +659,7 @@ td, th { padding: 3px 4px; }
   color: var(--acc, #d9a441);
   font-size: 11px;
   white-space: nowrap;
-  max-width: 150px;
+  max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
   animation: loading-pulse 1.4s ease-in-out infinite;

@@ -96,9 +96,11 @@ function route(m: ServerMessage): void {
     case "market_update":
       break;
     case "account_update":
-      // Account events are accepted only as a fallback when the local engine is
-      // not up yet (first frames after a reconnect).
-      if (!isLocalEngineActive()) store.applyAccount(m.account);
+      // The local engine owns the account, but until it has bars and can
+      // produce its first snapshot the store stays empty. In that window the
+      // server's mirrored account is the only truth: use it so the balance
+      // (and the deal ticket) is not blank while candles load.
+      if (!isLocalEngineActive() || !getState().account) store.applyAccount(m.account);
       break;
     case "order_update":
       if (!isLocalEngineActive()) store.applyOrder(m.order);
