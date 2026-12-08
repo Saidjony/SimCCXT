@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { store, useSim } from "../state/store";
 import type { Tool } from "../state/store";
 import { clearLocalSymbol } from "../replay/localEngine";
+import { DRAW_COLORS } from "./palette";
 
 function RayIcon(): JSX.Element {
   return (
@@ -132,6 +133,7 @@ interface DrawBarProps {
 export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps): JSX.Element {
   const tool = useSim((s) => s.tool);
   const symbol = useSim((s) => s.symbol);
+  const drawColor = useSim((s) => s.drawColor);
   /** Trash is armed by the first click and fires on the second. */
   const [armed, setArmed] = useState(false);
 
@@ -175,6 +177,21 @@ export function DrawBar({ magnet, onToggleMagnet, onScreenshot }: DrawBarProps):
           <Icon />
         </button>
       ))}
+      <div className="drawbar-sep" />
+      <div className="draw-colors" role="group" aria-label="Цвет новых уровней">
+        {DRAW_COLORS.map(({ id, color, title }) => (
+          <button
+            key={id}
+            className={"color-swatch" + (drawColor === color ? " active" : "")}
+            style={{ background: color }}
+            title={title}
+            aria-label={title}
+            aria-pressed={drawColor === color}
+            onClick={() => store.setDrawColor(color)}
+          />
+        ))}
+      </div>
+      <div className="drawbar-sep" />
       <button
         className={"tool-btn danger" + (armed ? " armed" : "")}
         title={armed

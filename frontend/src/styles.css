@@ -318,6 +318,20 @@ td, th { padding: 3px 4px; }
 .drawbar::-webkit-scrollbar { height: 4px; }
 .drawbar::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
 .drawbar-sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; flex: 0 0 auto; }
+.draw-colors {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+}
+.color-swatch {
+  width: 16px; height: 16px; border-radius: 50%; padding: 0;
+  border: 2px solid transparent; cursor: pointer; flex: 0 0 auto;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.color-swatch:hover { transform: scale(1.18); }
+.color-swatch.active {
+  border-color: var(--text);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(255, 255, 255, 0.15);
+}
 .tool-btn {
   background: transparent; border: 1px solid transparent; color: var(--muted);
   border-radius: 7px; padding: 3px; cursor: pointer; line-height: 0;

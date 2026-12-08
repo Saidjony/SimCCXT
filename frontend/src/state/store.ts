@@ -12,6 +12,7 @@ import type {
 import { EXCHANGE_IDS, applyCandleDelta, protectionSymbol } from "../types/protocol";
 import { CRITERIA } from "../trade/criteria";
 import { isTimeframe, type Timeframe } from "../market/timeframes";
+import { DEFAULT_DRAW_COLOR, normalizeDrawColor } from "../chart/palette";
 
 // Visual-only drawing objects. Never sent to Rust, never trade signals.
 // - ray:      horizontal level starting at t0 (1 click), rendered as overlay
@@ -87,6 +88,7 @@ const EXCHANGE_KEY = "simccxt.exchange.v1";
 const REPLAY_WINDOW_KEY = "simccxt.replay-window.v1";
 const TIMEFRAME_KEY = "simccxt.timeframe.v1";
 const DRAWINGS_KEY = "simccxt.drawings.v1";
+const DRAW_COLOR_KEY = "simccxt.draw-color.v1";
 const DEFAULT_WATCHLIST: Array<{ symbol: string; flagged: boolean }> = [
   { symbol: "BTC/USDT", flagged: false },
   { symbol: "ETH/USDT", flagged: false },
@@ -125,6 +127,23 @@ function persistDrawings(all: Record<string, Drawing[]>): void {
     window.localStorage.setItem(DRAWINGS_KEY, JSON.stringify(all));
   } catch {
     // storage full/unavailable: drawings still work for this page load
+  }
+}
+
+/** Selected color for new level/geometry drawings (see chart/palette.ts). */
+function loadDrawColor(): string {
+  try {
+    return normalizeDrawColor(window.localStorage.getItem(DRAW_COLOR_KEY));
+  } catch {
+    return DEFAULT_DRAW_COLOR;
+  }
+}
+
+function persistDrawColor(color: string): void {
+  try {
+    window.localStorage.setItem(DRAW_COLOR_KEY, color);
+  } catch {
+    // The picker still works for this page load.
   }
 }
 
@@ -550,6 +569,8 @@ export interface SimState {
   tool: Tool;
   /** Selected drawing (highlight + Delete key). Null = none. */
   selectedId: string | null;
+  /** Color assigned to new level/geometry drawings (chart/palette.ts). */
+  drawColor: string;
   /** Position-tool notional in USDT (entry size = usdt / entry price). */
   positionSizeUsdt: number;
   /** Risk terminal: starting capital (reference) and fixed risk per trade. */
@@ -651,6 +672,7 @@ let state: SimState = {
   drawingsBySymbol: loadDrawings(),
   tool: "none",
   selectedId: null,
+  drawColor: loadDrawColor(),
   positionSizeUsdt: 100,
   initialCapitalUsdt: initialUi.initialCapitalUsdt,
   fixedRiskUsdt: initialUi.fixedRiskUsdt,
@@ -1005,6 +1027,11 @@ export const store = {
   setTool(tool: Tool): void {
     set({ tool });
     if (tool !== "none") set({ selectedId: null });
+  },
+  setDrawColor(color: string): void {
+    const next = normalizeDrawColor(color);
+    set({ drawColor: next });
+    persistDrawColor(next);
   },
   selectDrawing(id: string | null): void {
     set({ selectedId: id });

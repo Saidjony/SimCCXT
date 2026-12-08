@@ -903,7 +903,7 @@ export function Chart(): JSX.Element {
     brushPointsRef.current = [];
     engineRef.current?.setGhost(null);
     if (pts.length > 1) {
-      store.addDrawing({ kind: "brush", points: pts, color: "#4a9ec4", title: "ручка" });
+      store.addDrawing({ kind: "brush", points: pts, color: getState().drawColor, title: "ручка" });
     }
     store.setTool("none");
     syncChartInteractions();
@@ -926,10 +926,11 @@ export function Chart(): JSX.Element {
       restoreRuler();
       return;
     }
+    const color = getState().drawColor;
     const pend = pendingRef.current;
     try {
       if (active === "ray") {
-        store.addDrawing({ kind: "ray", t0: t, price, color: "#4a9ec4", title: "луч " + price.toFixed(1) });
+        store.addDrawing({ kind: "ray", t0: t, price, color, title: "луч " + price.toFixed(1) });
         store.setTool("none");
       } else if (active === "note") {
         const text = window.prompt("Текст заметки:", "");
@@ -952,7 +953,7 @@ export function Chart(): JSX.Element {
           const [a, b] = pend;
           store.addDrawing({
             kind: "zone", t1: a.t, p1: a.p, t2: b.t, p2: b.p,
-            color: "#4a9ec4",
+            color,
             title: "зона " + Math.min(a.p, b.p).toFixed(0) + "–" + Math.max(a.p, b.p).toFixed(0),
           });
         } else if (active === "position") {
@@ -968,7 +969,7 @@ export function Chart(): JSX.Element {
           const [a, b] = pend;
           store.addDrawing({
             kind: "arrow", t0: a.t, price: a.p, t1: b.t, price1: b.p,
-            color: "#4a9ec4",
+            color,
             title: "стрелка",
           });
         } else if (active === "ruler") {
