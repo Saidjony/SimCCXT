@@ -27,6 +27,7 @@ import {
   diarySymbols,
   fmtChartTime,
   fmtDuration,
+  fmtMoney,
   fmtPnl,
   fmtPrice,
   markersOutsideCandles,
@@ -531,7 +532,9 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
             <tr>
               <th>Открытая позиция</th>
               <th>Сторона</th>
-              <th className="num">Кол-во</th>
+              <th className="num" title="Размер позиции в деньгах: количество × цена марка">
+                Сумма
+              </th>
               <th className="num">Вход</th>
               <th className="num">Марк</th>
               <th className="num">Unrealized</th>
@@ -544,7 +547,12 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 <td className={p.side === "long" ? "pos" : "neg"}>
                   {p.side === "long" ? "LONG" : "SHORT"}
                 </td>
-                <td className="num">{p.qty}</td>
+                <td
+                  className="num"
+                  title={`${fmtPrice(p.qty)} ${p.symbol.split("/")[0]} по марку`}
+                >
+                  {fmtMoney(p.qty * p.mark_price)}
+                </td>
                 <td className="num">{fmtPrice(p.entry_price)}</td>
                 <td className="num">{fmtPrice(p.mark_price)}</td>
                 <td className={"num" + (p.unrealized > 0 ? " pos" : p.unrealized < 0 ? " neg" : "")}>
@@ -572,7 +580,12 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 </th>
                 <th>Символ</th>
                 <th>Сторона</th>
-                <th className="num">Кол-во</th>
+                <th
+                  className="num"
+                  title="Размер сделки в деньгах: количество × цена входа"
+                >
+                  Сумма
+                </th>
                 <th className="num">Вход</th>
                 <th className="num">Выход</th>
                 <th
@@ -610,6 +623,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 // Only the charted symbol has bars loaded, so other symbols show
                 // "—" rather than a made-up excursion.
                 const review = reviewByRef.get(ref);
+                const notional = t.qty * t.entry_price;
                 return (
                   <tr
                     key={ref}
@@ -624,7 +638,12 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                     <td className={t.side === "long" ? "pos" : "neg"}>
                       {t.side === "long" ? "LONG" : "SHORT"}
                     </td>
-                    <td className="num">{t.qty}</td>
+                    <td
+                      className="num"
+                      title={`${fmtPrice(t.qty)} ${t.symbol.split("/")[0]} по входу`}
+                    >
+                      {fmtMoney(notional)}
+                    </td>
                     <td className="num">{fmtPrice(t.entry_price)}</td>
                     <td className="num">{fmtPrice(t.exit_price)}</td>
                     <td className={"num" + (t.pnl > 0 ? " pos" : t.pnl < 0 ? " neg" : "")}>

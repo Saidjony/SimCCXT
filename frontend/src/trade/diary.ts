@@ -93,6 +93,20 @@ export function fmtPnl(n: number): string {
 }
 
 /**
+ * Position size in money, two decimals: a diary row shows what the trade was
+ * worth (qty x price), not how many coins it moved. That unit is comparable
+ * across coins, which a raw coin count is not.
+ */
+export function fmtMoney(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  const value = Object.is(n, -0) ? 0 : n;
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+/**
  * Stable identity of one reconstructed trade inside a trader's history.
  *
  * Order ids restart at 1 on every page load, so `entry-exit` alone collides

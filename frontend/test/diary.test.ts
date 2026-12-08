@@ -9,6 +9,7 @@ import {
   diarySymbols,
   fmtChartTime,
   fmtDuration,
+  fmtMoney,
   fmtPnl,
   fmtPrice,
   markersOutsideCandles,
@@ -363,6 +364,14 @@ describe("formatters", () => {
     assert.equal(fmtPnl(Number.NaN), "—");
     // A fee-free session passes `-Math.abs(0)`; it must not read "-0".
     assert.equal(fmtPnl(-Math.abs(0)), "0");
+  });
+
+  it("fmtMoney shows the trade size in money, always two decimals", () => {
+    // IDOL: 19230.769 coins x 0.02152 = ~413.85 USDT.
+    assert.equal(fmtMoney(19230.769230769245 * 0.02152), "413.85");
+    assert.equal(fmtMoney(1234.5), "1,234.50");
+    assert.equal(fmtMoney(0), "0.00");
+    assert.equal(fmtMoney(Number.NaN), "—");
   });
 
   it("tradeRef keeps symbols and page loads apart", () => {
