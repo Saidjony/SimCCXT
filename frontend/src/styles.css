@@ -495,6 +495,11 @@ td, th { padding: 3px 4px; }
 }
 .diary-stat strong { font-size: 15px; font-variant-numeric: tabular-nums; }
 .diary-symbols { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.diary-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.diary-toolbar .diary-symbols { margin-bottom: 0; }
 .diary-link { color: var(--accent); text-decoration: none; }
 .diary-link:hover { text-decoration: underline; }
 .diary-chart-wrap { position: relative; margin-bottom: 14px; }
@@ -502,6 +507,10 @@ td, th { padding: 3px 4px; }
   height: 420px; width: 100%;
   background: var(--bg1); border: 1px solid var(--line); border-radius: 8px;
 }
+/* “Общая картина”: more room for the whole coin and its levels. */
+.diary-chart.diary-chart-overview { height: 560px; }
+.diary-note.level-note { color: #e0af68; padding: 0 0 10px; }
+
 .diary-chart-wrap .diary-note {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   padding: 0; pointer-events: none;

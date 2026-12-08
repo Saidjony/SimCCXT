@@ -13,6 +13,7 @@ import {
   fmtPrice,
   markersOutsideCandles,
   overallR,
+  parseDiaryDrawings,
   safeStats,
   tradeRef,
   traderFromSearch,
@@ -382,5 +383,48 @@ describe("formatters", () => {
       tradeRef({ symbol: "BTC/USDT", entry_order_id: "1", exit_order_id: "2" }),
       "BTC/USDT|1-2",
     );
+  });
+});
+
+describe("parseDiaryDrawings", () => {
+  it("parses symbol-tagged drawings for the charted coin only", () => {
+    const raw = [
+      { kind: "ray", t0: 10, price: 100, color: "#e0af68", title: "global", symbol: "IDOL/USDT" },
+      { kind: "ray", t0: 11, price: 200, color: "#4a9ec4", title: "other", symbol: "BTC/USDT" },
+    ];
+    const out = parseDiaryDrawings(raw, "IDOL/USDT", "BTC/USDT");
+    assert.equal(out.length, 1);
+    assert.equal((out[0] as { price: number }).price, 100);
+    assert.equal(out[0].color, "#e0af68");
+  });
+
+  it("shows legacy untagged records only for the session coin", () => {
+    const raw = [{ kind: "ray", t0: 10, price: 100, color: "#4a9ec4", title: "old" }];
+    assert.equal(parseDiaryDrawings(raw, "IDOL/USDT", "IDOL/USDT").length, 1);
+    assert.equal(parseDiaryDrawings(raw, "BTC/USDT", "IDOL/USDT").length, 0);
+  });
+
+  it("drops malformed records instead of guessing", () => {
+    const raw = [
+      { kind: "ray", t0: 10, price: Number.NaN, color: "#fff", title: "nan" },
+      { kind: "zone", t1: 1, p1: 2, t2: 3, p2: "x", color: "#fff", title: "bad" },
+      { kind: "brush", points: [{ t: 1, p: 2 }], color: "#fff", title: "short" },
+      { kind: "nope", color: "#fff" },
+      null,
+      7,
+    ];
+    assert.deepEqual(parseDiaryDrawings(raw, "IDOL/USDT", "IDOL/USDT"), []);
+  });
+
+  it("defaults colour/title and de-duplicates ids", () => {
+    const raw = [
+      { kind: "ray", id: "same", t0: 1, price: 1 },
+      { kind: "ray", id: "same", t0: 2, price: 2 },
+    ];
+    const out = parseDiaryDrawings(raw, "IDOL/USDT");
+    assert.equal(out.length, 2);
+    assert.notEqual(out[0].id, out[1].id);
+    assert.equal(out[0].color, "#4a9ec4");
+    assert.equal(out[0].title, "ray");
   });
 });

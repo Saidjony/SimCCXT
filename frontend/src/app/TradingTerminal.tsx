@@ -44,9 +44,25 @@ export function TradingTerminal(): JSX.Element {
   useEffect(() => {
     const push = (): void => {
       const s = getState();
+      // Publish every coin's drawings, tagged with its symbol. Otherwise the
+      // diary could only ever show the levels of whichever coin happened to
+      // be active when the periodic push ran.
+      const drawings: Array<Record<string, unknown>> = [];
+      const seen = new Set<string>();
+      const add = (list: readonly unknown[], coin: string): void => {
+        for (const item of list) {
+          const drawing = item as { id?: unknown };
+          const key = `${coin}|${String(drawing?.id ?? "")}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          drawings.push({ ...(item as Record<string, unknown>), symbol: coin });
+        }
+      };
+      for (const [coin, list] of Object.entries(s.drawingsBySymbol)) add(list, coin);
+      add(s.drawings, s.symbol);
       sendSim({
         type: "diary_meta",
-        drawings: s.drawings as unknown as Array<Record<string, unknown>>,
+        drawings,
         criteria: s.chartCriteria,
       });
     };

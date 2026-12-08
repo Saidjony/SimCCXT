@@ -9,6 +9,7 @@ import type {
   DiaryStats,
   DiaryTrade,
 } from "../types/protocol";
+import type { Drawing } from "../state/store";
 
 /** Nick from `?trader=...`, percent-decoded; null/empty → null (no diary). */
 export function traderFromSearch(search: string): string | null {
@@ -338,4 +339,121 @@ export function overallR(diary: DiaryData): number {
   const pnl = safeStats(diary).total_pnl;
   if (!(risk > 0)) return 0;
   return pnl / risk;
+}
+
+const DRAWING_KINDS = new Set(["ray", "vline", "zone", "position", "note", "arrow", "brush"]);
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function sameSymbol(left: string, right: string): boolean {
+  return left.trim().toUpperCase() === right.trim().toUpperCase();
+}
+
+/**
+ * Validate the trader's published drawings (`diary.drawings`) into the same
+ * `Drawing` union the chart primitives render.
+ *
+ * Newer clients tag every drawing with its coin. Untagged records are legacy:
+ * they belong to the session's active coin, so they are shown only when the
+ * diary is charting that coin. Anything malformed is dropped instead of being
+ * guessed at — a stray `NaN` would poison the price axis.
+ */
+export function parseDiaryDrawings(
+  raw: unknown,
+  symbol: string,
+  sessionSymbol?: string,
+): Drawing[] {
+  if (!Array.isArray(raw) || !symbol) return [];
+  const out: Drawing[] = [];
+  const ids = new Set<string>();
+  const limit = Math.min(raw.length, 512);
+
+  for (let index = 0; index < limit; index += 1) {
+    const value: unknown = raw[index];
+    if (!value || typeof value !== "object") continue;
+    const source = value as Record<string, unknown>;
+    const kind = source.kind;
+    if (typeof kind !== "string" || !DRAWING_KINDS.has(kind)) continue;
+
+    if (typeof source.symbol === "string") {
+      if (!sameSymbol(source.symbol, symbol)) continue;
+    } else if (sessionSymbol && !sameSymbol(sessionSymbol, symbol)) {
+      continue;
+    }
+
+    const color =
+      typeof source.color === "string" && source.color.trim() !== ""
+        ? source.color
+        : "#4a9ec4";
+    const title =
+      typeof source.title === "string" && source.title.trim() !== ""
+        ? source.title
+        : kind;
+    let id = typeof source.id === "string" && source.id !== "" ? source.id : `diary-${index}`;
+    while (ids.has(id)) id = `${id}-${index}`;
+    ids.add(id);
+    const base = { id, color, title };
+
+    switch (kind) {
+      case "ray":
+        if (!finiteNumber(source.t0) || !finiteNumber(source.price)) continue;
+        out.push({ ...base, kind: "ray", t0: source.t0, price: source.price });
+        break;
+      case "vline":
+        if (!finiteNumber(source.t)) continue;
+        out.push({ ...base, kind: "vline", t: source.t });
+        break;
+      case "zone":
+        if (
+          !finiteNumber(source.t1) || !finiteNumber(source.p1) ||
+          !finiteNumber(source.t2) || !finiteNumber(source.p2)
+        ) continue;
+        out.push({
+          ...base, kind: "zone",
+          t1: source.t1, p1: source.p1, t2: source.t2, p2: source.p2,
+        });
+        break;
+      case "position":
+        if (
+          !finiteNumber(source.t1) || !finiteNumber(source.t2) ||
+          !finiteNumber(source.entry) || !finiteNumber(source.sl) ||
+          !finiteNumber(source.tp)
+        ) continue;
+        out.push({
+          ...base, kind: "position",
+          t1: source.t1, t2: source.t2,
+          entry: source.entry, sl: source.sl, tp: source.tp,
+        });
+        break;
+      case "note":
+        if (!finiteNumber(source.t0) || !finiteNumber(source.price)) continue;
+        out.push({ ...base, kind: "note", t0: source.t0, price: source.price });
+        break;
+      case "arrow":
+        if (
+          !finiteNumber(source.t0) || !finiteNumber(source.price) ||
+          !finiteNumber(source.t1) || !finiteNumber(source.price1)
+        ) continue;
+        out.push({
+          ...base, kind: "arrow",
+          t0: source.t0, price: source.price, t1: source.t1, price1: source.price1,
+        });
+        break;
+      case "brush": {
+        if (!Array.isArray(source.points)) continue;
+        const points: Array<{ t: number; p: number }> = [];
+        for (const point of source.points) {
+          if (!point || typeof point !== "object") continue;
+          const pt = point as Record<string, unknown>;
+          if (finiteNumber(pt.t) && finiteNumber(pt.p)) points.push({ t: pt.t, p: pt.p });
+        }
+        if (points.length < 2) continue;
+        out.push({ ...base, kind: "brush", points });
+        break;
+      }
+    }
+  }
+  return out;
 }

@@ -9,6 +9,7 @@ import {
   createSeriesMarkers,
 } from "lightweight-charts";
 import type {
+  AutoscaleInfo,
   IChartApi,
   ISeriesApi,
   ISeriesMarkersPluginApi,
@@ -30,11 +31,15 @@ import {
   fmtPrice,
   markersOutsideCandles,
   overallR,
+  parseDiaryDrawings,
   safeStats,
   tradeRef,
 } from "../trade/diary";
 import { criterionLabel } from "../trade/criteria";
-import { priceAxisFormat } from "../chart/overlays";
+import { drawingPadding, priceAxisFormat } from "../chart/overlays";
+import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
+import { DrawingEngine } from "../chart/primitives/engine";
+import type { Drawing } from "../state/store";
 import { buildReview } from "../trade/review";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
@@ -59,6 +64,19 @@ function fmtExcursion(r: number | null, pct: number | null, sign: "+" | "−"): 
   if (r !== null && Number.isFinite(r)) return `${sign}${r.toFixed(1)}R`;
   if (pct !== null && Number.isFinite(pct)) return `${sign}${pct.toFixed(2)}%`;
   return "—";
+}
+
+/** Human label for a drawing kind in the diary's level lists. */
+function levelKind(drawing: Drawing): string {
+  switch (drawing.kind) {
+    case "ray": return "уровень";
+    case "zone": return "зона";
+    case "position": return "позиция";
+    case "note": return "заметка";
+    case "arrow": return "стрелка";
+    case "vline": return "барьер";
+    case "brush": return "ручка";
+  }
 }
 
 interface SortState {
@@ -143,6 +161,10 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const [symbol, setSymbol] = useState<string>("");
   const [sort, setSort] = useState<SortState>({ by: "time", dir: "asc" });
   const [selectedRef, setSelectedRef] = useState<string>("");
+  /** Whole-coin view: full session window, every trade and every level. */
+  const [overview, setOverview] = useState(false);
+  /** Candles are being (re)loaded: the chart should say so, not "no bars". */
+  const [chartLoading, setChartLoading] = useState(false);
 
   const trades: DiaryTrade[] = diary?.trades ?? [];
   const positions: DiaryPosition[] = diary?.positions ?? [];
@@ -153,10 +175,49 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   // the session symbol then left the table empty.
   const activeSymbol = symbol || (symbols.length > 0 ? symbols[0] : (diary?.symbol || ""));
 
+  // Levels the trader published for this coin. Legacy records (no symbol tag)
+  // belong to the session's active coin, so they are only shown for it.
+  const drawings = useMemo<Drawing[]>(
+    () => (diary ? parseDiaryDrawings(diary.drawings, activeSymbol, diary.symbol) : []),
+    [diary, activeSymbol],
+  );
+
   const visibleTrades = useMemo(
     () => (activeSymbol ? trades.filter((t) => t.symbol === activeSymbol) : trades),
     [trades, activeSymbol],
   );
+
+  const selectedTrade = useMemo(
+    () => (selectedRef ? visibleTrades.find((t) => tradeRef(t) === selectedRef) : undefined),
+    [selectedRef, visibleTrades],
+  );
+
+  /** Levels close enough to the clicked trade to explain it. */
+  const nearbyLevels = useMemo(() => {
+    if (!selectedTrade) return [];
+    const lo = Math.min(selectedTrade.entry_price, selectedTrade.exit_price);
+    const hi = Math.max(selectedTrade.entry_price, selectedTrade.exit_price);
+    // At least 0.5% of the price so a tiny trade still shows its level.
+    const tolerance = Math.max(hi - lo, Math.abs(selectedTrade.entry_price) * 0.005, 1e-12);
+    return levelsNear(drawings, lo, hi, tolerance);
+  }, [selectedTrade, drawings]);
+
+  const axisPrices = useMemo(() => {
+    if (overview) {
+      // Whole coin: every level, except absurd outliers that would flatten the
+      // candles. The band is relative to the loaded bars.
+      let low = Infinity;
+      let high = -Infinity;
+      for (const candle of candles) {
+        if (candle[3] < low) low = candle[3];
+        if (candle[2] > high) high = candle[2];
+      }
+      const all = drawings.flatMap((drawing) => levelPrices(drawing));
+      return candles.length > 0 ? clampToCandleBand(all, low, high) : all;
+    }
+    return nearbyLevels.map((level) => level.price);
+  }, [overview, drawings, nearbyLevels, candles]);
+
   const sortedTrades = useMemo(() => {
     const rows = [...visibleTrades];
     const m = sort.dir === "asc" ? 1 : -1;
@@ -229,15 +290,23 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   }, [nick]);
 
   // Candles around the trades of the active symbol — not the whole replay
-  // window. The chart only has to explain what the trader did.
+  // window. The chart only has to explain what the trader did. The overview
+  // button deliberately loads the whole session window instead.
   const windows = useMemo(() => {
     if (!diary) return [];
+    if (overview && diary.range) {
+      const start = diary.range.start_ms;
+      const end = diary.range.end_ms;
+      if (Number.isFinite(start) && Number.isFinite(end) && start < end) {
+        return [{ start_ms: start, end_ms: end }];
+      }
+    }
     const timeframe = timeframeOr(diary.timeframe, "5m");
     const tfMs = TIMEFRAME_MS[timeframe] ?? 300_000;
     // ~12 bars of context on each side, at least an hour, at most a week.
     const pad = Math.min(Math.max(3_600_000, tfMs * 12), 7 * 86_400_000);
     return chartWindows(trades, positions, activeSymbol, pad);
-  }, [diary, trades, positions, activeSymbol]);
+  }, [diary, trades, positions, activeSymbol, overview]);
 
   // The server may serve a window shorter than asked (its cache holds a recent
   // tail). Markers outside it cannot be drawn — say which ones, rather than
@@ -255,6 +324,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     let alive = true;
     setCandleError("");
     setCandles([]);
+    setChartLoading(true);
     // Candles for the diary chart come from THIS browser, not from our server:
     // 5m from the venue, aggregated locally to the diary's timeframe. The
     // server only told us which symbol/timeframe/range the trader replayed.
@@ -309,6 +379,9 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
       })
       .catch((e: unknown) => {
         if (alive) setCandleError(e instanceof Error ? e.message : "нет свечей");
+      })
+      .finally(() => {
+        if (alive) setChartLoading(false);
       });
     return () => {
       alive = false;
@@ -362,34 +435,70 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         <Stat label="Комиссии" value={fmtPnl(-Math.abs(stats.fees))} tone={-Math.abs(stats.fees)} />
       </div>
 
-      {symbols.length > 1 && (
-        <div className="diary-symbols">
-          {symbols.map((s) => (
-            <button
-              key={s}
-              type="button"
-              className={"chip" + (s === activeSymbol ? " more" : "")}
-              onClick={() => {
-                setSymbol(s);
-                setSelectedRef("");
-              }}
-            >
-              {s}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="diary-toolbar">
+        <button
+          type="button"
+          className={"chip" + (overview ? " more" : "")}
+          title={overview
+            ? "Вернуться к просмотру выбранной сделки"
+            : "Показать всю монету: все свечи, сделки и уровни"}
+          onClick={() => {
+            setOverview((value) => !value);
+            setSelectedRef("");
+          }}
+        >
+          {overview ? "К сделкам" : "Общая картина"}
+        </button>
+        {symbols.length > 1 && (
+          <div className="diary-symbols">
+            {symbols.map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={"chip" + (s === activeSymbol ? " more" : "")}
+                onClick={() => {
+                  setSymbol(s);
+                  setSelectedRef("");
+                  setOverview(false);
+                }}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        )}
+        {drawings.length > 0 && (
+          <span className="lbl">уровней: {drawings.length}</span>
+        )}
+      </div>
 
       <DiaryChart
         trades={trades}
         positions={positions}
         symbol={activeSymbol}
         candles={candles}
-        note={candleError || offscreenNote}
+        drawings={drawings}
+        nearPrices={axisPrices}
+        overview={overview}
+        note={
+          chartLoading
+            ? `Загрузка свечей ${activeSymbol}…`
+            : candleError || offscreenNote
+        }
         selectedRef={selectedRef}
       />
 
-      {(diary.criteria && Object.keys(diary.criteria).length > 0 || Boolean(diary.drawings?.length)) && (
+      {selectedTrade && nearbyLevels.length > 0 && (
+        <div className="diary-note level-note">
+          Уровни рядом со сделкой:{" "}
+          {[...new Map(nearbyLevels.map((level) => [level.price, level])).values()]
+            .slice(0, 8)
+            .map((level) => `${fmtPrice(level.price)} (${levelKind(level.drawing)})`)
+            .join(" · ")}
+        </div>
+      )}
+
+      {(diary.criteria && Object.keys(diary.criteria).length > 0 || drawings.length > 0) && (
         <div className="diary-meta">
           <div className="lbl">Контекст графиков трейдера</div>
           {diary.criteria && Object.keys(diary.criteria).length > 0 && (
@@ -404,11 +513,11 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
               ))}
             </div>
           )}
-          {diary.drawings && diary.drawings.length > 0 && (
+          {drawings.length > 0 && (
             <div className="diary-drawings">
-              {diary.drawings.map((d, i) => (
-                <span key={i} className="chip">
-                  {String(d["kind"] ?? "?")}: {String(d["title"] ?? "").slice(0, 48)}
+              {drawings.map((d) => (
+                <span key={d.id} className="chip">
+                  {levelKind(d)}: {d.title.slice(0, 48)}
                 </span>
               ))}
             </div>
@@ -505,7 +614,10 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                   <tr
                     key={ref}
                     className={sel ? "sel" : ""}
-                    onClick={() => setSelectedRef(sel ? "" : ref)}
+                    onClick={() => {
+                      setOverview(false);
+                      setSelectedRef(sel ? "" : ref);
+                    }}
                   >
                     <td>{fmtDuration(t.entry_time_ms, t.exit_time_ms)}</td>
                     <td>{t.symbol}</td>
@@ -565,14 +677,19 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: num
 }
 
 /**
- * Bars + per-trade entry→exit segments + entry/exit arrows. Own chart
- * instance, no crosshair sync, no drawings — a self-contained read-only view.
+ * Bars + per-trade entry→exit segments + entry/exit arrows + the trader's own
+ * levels. Own chart instance, no crosshair sync — a self-contained read-only
+ * view. The drawing primitives are the SAME ones the terminal uses, so a ray
+ * or a zone looks exactly as the trader drew it.
  */
 function DiaryChart({
   trades,
   positions,
   symbol,
   candles,
+  drawings,
+  nearPrices,
+  overview,
   note,
   selectedRef,
 }: {
@@ -580,6 +697,10 @@ function DiaryChart({
   positions: DiaryPosition[];
   symbol: string;
   candles: CandleRow[];
+  drawings: Drawing[];
+  /** Level prices the clicked trade needs on screen (empty = none). */
+  nearPrices: number[];
+  overview: boolean;
   note: string;
   selectedRef: string;
 }): JSX.Element {
@@ -587,6 +708,9 @@ function DiaryChart({
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Bar"> | null>(null);
   const lineSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
+  const engineRef = useRef<DrawingEngine | null>(null);
+  const candleTimesRef = useRef<number[]>([]);
+  const nearPricesRef = useRef<number[]>([]);
   /** Markers are a plugin in v5: created once, fed on every diary change. */
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
 
@@ -610,30 +734,57 @@ function DiaryChart({
       upColor: "#3d9a50",
       downColor: "#d46666",
       thinBars: false,
+      // Keep the clicked trade's nearby levels on screen without letting a
+      // far-away level squash the candles (see drawingPadding).
+      autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => {
+        const info = base();
+        const extra = nearPricesRef.current;
+        if (!info || !info.priceRange || extra.length === 0) return info;
+        const minValue = Math.min(info.priceRange.minValue, ...extra);
+        const maxValue = Math.max(info.priceRange.maxValue, ...extra);
+        const padding = drawingPadding(minValue, maxValue);
+        return {
+          priceRange: { minValue: minValue - padding, maxValue: maxValue + padding },
+          margins: info.margins,
+        };
+      },
     });
     series.applyOptions({ priceFormat: { type: "price", ...priceAxisFormat(1) } });
     chartRef.current = chart;
     seriesRef.current = series;
     markersPluginRef.current = createSeriesMarkers(series, []);
+    engineRef.current = new DrawingEngine({
+      chart,
+      series,
+      times: () => candleTimesRef.current,
+      positionSizeUsdt: 0,
+      symbol,
+    });
     const observer = new ResizeObserver(() => {
       chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
     });
     observer.observe(el);
     return () => {
       observer.disconnect();
+      engineRef.current?.destroy();
+      engineRef.current = null;
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
       markersPluginRef.current = null;
       lineSeriesRef.current = [];
+      candleTimesRef.current = [];
     };
   }, []);
 
-  // Bars + markers + per-trade entry→exit line segments.
+  // Bars + levels + markers + per-trade entry→exit line segments.
   useEffect(() => {
     const chart = chartRef.current;
     const series = seriesRef.current;
     if (!chart || !series) return;
+    const times = candles.map((c) => c[0]);
+    candleTimesRef.current = times;
+    nearPricesRef.current = nearPrices;
     series.setData(
       candles.map((c) => ({
         time: Math.floor(c[0] / 1000) as UTCTimestamp,
@@ -643,6 +794,10 @@ function DiaryChart({
         close: c[4],
       })),
     );
+    // Levels use the same price/time mapping as the bars, so the series data
+    // (and therefore the coordinate space) must be in place before syncing.
+    engineRef.current?.setContext({ positionSizeUsdt: 0, symbol });
+    engineRef.current?.sync(times.length > 0 ? drawings : [], null);
     // Tick size follows the price magnitude, so a 0.09 pair is not rounded to
     // whole cents on the review chart either.
     const lastCandle = candles[candles.length - 1];
@@ -659,8 +814,6 @@ function DiaryChart({
       }
     }
     lineSeriesRef.current = [];
-
-    const times = candles.map((c) => c[0]);
 
     const fitTo = (lo: number, hi: number) => {
       const pad = Math.max((hi - lo) * 0.15, 1_800_000);
@@ -680,7 +833,10 @@ function DiaryChart({
       : undefined;
 
     if (times.length > 0) {
-      if (selected) {
+      if (overview) {
+        // Whole coin: every loaded bar and every level.
+        chart.timeScale().fitContent();
+      } else if (selected) {
         fitTo(selected.entry_time_ms, selected.exit_time_ms);
       } else {
         // Open on the trader's actions, not on the whole replay window: with 60
@@ -755,11 +911,14 @@ function DiaryChart({
     }
 
     // A selected row zooms to that trade (set above, before the markers).
-  }, [candles, trades, positions, symbol, selectedRef]);
+  }, [candles, trades, positions, symbol, selectedRef, drawings, nearPrices, overview]);
 
   return (
-    <div className="diary-chart-wrap">
-      <div className="diary-chart" ref={hostRef} />
+    <div className={"diary-chart-wrap" + (overview ? " overview" : "")}>
+      <div
+        className={"diary-chart" + (overview ? " diary-chart-overview" : "")}
+        ref={hostRef}
+      />
       {candles.length === 0 ? (
         <div className="diary-note">{note || `Нет свечей для ${symbol || "символа"}.`}</div>
       ) : note ? (

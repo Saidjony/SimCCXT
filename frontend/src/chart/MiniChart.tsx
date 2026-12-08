@@ -8,10 +8,10 @@ import {
 } from "lightweight-charts";
 import type { AutoscaleInfo, IChartApi, ISeriesApi, UTCTimestamp } from "lightweight-charts";
 import type { CandleRow } from "../types/protocol";
-import type { Drawing } from "../state/store";
 import { chartCriteriaKey, getState, useSim } from "../state/store";
 import { criterionLabel } from "../trade/criteria";
-import { nearestCandleTime, drawingPadding, priceAxisFormat } from "./overlays";
+import { nearestCandleTime, priceAxisFormat } from "./overlays";
+import { autoscaleForDrawings } from "./drawingGeom";
 import { watchAdaptivePriceAxis } from "./adaptivePriceAxis";
 import { ChartCriteriaPicker } from "./ChartCriteriaPicker";
 import { DrawingEngine } from "./primitives/engine";
@@ -308,64 +308,6 @@ export function MiniChart({
       </div>
     </section>
   );
-}
-
-function autoscaleForDrawings(
-  chart: IChartApi,
-  base: AutoscaleInfo | null,
-  drawings: Drawing[],
-  candleTimes: number[],
-): AutoscaleInfo | null {
-  const visible = chart.timeScale().getVisibleRange();
-  if (
-    !visible ||
-    typeof visible.from !== "number" ||
-    typeof visible.to !== "number" ||
-    candleTimes.length === 0
-  ) return base;
-  const from = visible.from * 1000;
-  const to = visible.to * 1000;
-  const extraPrices: number[] = [];
-  for (const drawing of drawings) {
-    const [start, end] = drawingTimeBounds(drawing);
-    const projectedStart = nearestCandleTime(candleTimes, start);
-    const projectedEnd = nearestCandleTime(candleTimes, end);
-    if (projectedStart === null || projectedEnd === null) continue;
-    if (Math.max(projectedStart, projectedEnd) < from || Math.min(projectedStart, projectedEnd) > to) continue;
-    extraPrices.push(...drawingPrices(drawing));
-  }
-  if (extraPrices.length === 0) return base;
-  const minValue = Math.min(base?.priceRange?.minValue ?? Infinity, ...extraPrices);
-  const maxValue = Math.max(base?.priceRange?.maxValue ?? -Infinity, ...extraPrices);
-  const padding = drawingPadding(minValue, maxValue);
-  return {
-    priceRange: { minValue: minValue - padding, maxValue: maxValue + padding },
-    margins: base?.margins,
-  };
-}
-
-function drawingTimeBounds(drawing: Drawing): [number, number] {
-  switch (drawing.kind) {
-    case "ray": return [drawing.t0, drawing.t0];
-    case "vline": return [drawing.t, drawing.t];
-    case "zone":
-    case "position": return [drawing.t1, drawing.t2];
-    case "note": return [drawing.t0, drawing.t0];
-    case "arrow": return [drawing.t0, drawing.t1];
-    case "brush": return drawing.points.length ? [drawing.points[0].t, drawing.points[drawing.points.length - 1].t] : [0, 0];
-  }
-}
-
-function drawingPrices(drawing: Drawing): number[] {
-  switch (drawing.kind) {
-    case "ray": return [drawing.price];
-    case "vline": return [];
-    case "zone": return [drawing.p1, drawing.p2];
-    case "position": return [drawing.entry, drawing.sl, drawing.tp];
-    case "note": return [drawing.price];
-    case "arrow": return [drawing.price, drawing.price1];
-    case "brush": return drawing.points.map((pt) => pt.p);
-  }
 }
 
 /**

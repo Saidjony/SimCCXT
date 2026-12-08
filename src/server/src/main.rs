@@ -1405,9 +1405,11 @@ impl Engine {
             } => {
                 let s = self.session(to);
                 // Bound size so a misbehaving client can't bloat the session.
+                // Drawings are now tagged per coin, so the cap covers the whole
+                // watchlist rather than one active series.
                 let mut meta = s.diary_meta.clone();
                 if let Some(d) = drawings {
-                    meta["drawings"] = serde_json::Value::Array(d.into_iter().take(64).collect());
+                    meta["drawings"] = serde_json::Value::Array(d.into_iter().take(256).collect());
                 }
                 if let Some(c) = criteria {
                     const MAX_KEYS: usize = 32;
