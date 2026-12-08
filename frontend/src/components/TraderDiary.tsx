@@ -29,6 +29,7 @@ import {
   executionForTrade,
   fmtChartTime,
   fmtDuration,
+  fmtHourRange,
   fmtMoney,
   fmtPnl,
   fmtPrice,
@@ -36,8 +37,10 @@ import {
   markersOutsideCandles,
   overallR,
   parseDiaryDrawings,
+  pluralRu,
   safeStats,
   timeStats,
+  tradeHourHistogram,
   tradeRef,
 } from "../trade/diary";
 import { criterionLabel } from "../trade/criteria";
@@ -461,6 +464,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const stats = safeStats(diary);
   const r = overallR(diary);
   const time = timeStats(diary.trades ?? []);
+  const hours = tradeHourHistogram(diary.trades ?? []);
 
   return (
     <div className="diary-page">
@@ -506,6 +510,53 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
           value={time.count > 0 ? fmtSpan(time.total_ms) : "—"}
         />
       </div>
+
+      {hours.total > 0 && (
+        <div
+          className="diary-activity"
+          role="img"
+          aria-label={`Пик активности ${fmtHourRange(hours.peak_hour)} UTC: ${hours.peak_count} ${pluralRu(hours.peak_count, "сделка", "сделки", "сделок")}`}
+        >
+          <div className="diary-activity-info">
+            <span className="lbl">Пик активности · UTC</span>
+            <strong className="diary-activity-peak">{fmtHourRange(hours.peak_hour)}</strong>
+            <span className="diary-activity-sub">
+              {hours.peak_count}{" "}
+              {pluralRu(hours.peak_count, "сделка", "сделки", "сделок")}
+              {" · "}
+              {Math.round((hours.peak_count / hours.total) * 100)}% входов
+            </span>
+          </div>
+          <div className="diary-activity-chart">
+            <div className="activity-bars">
+              {hours.counts.map((count, hour) => {
+                const ratio = hours.peak_count > 0 ? count / hours.peak_count : 0;
+                const peak = hour === hours.peak_hour && hours.peak_count > 0;
+                return (
+                  <div
+                    key={hour}
+                    className={"activity-bar" + (peak ? " peak" : "")}
+                    title={`${fmtHourRange(hour)} UTC — ${count} ${pluralRu(count, "сделка", "сделки", "сделок")}`}
+                    style={{
+                      height: `${count > 0 ? 10 + ratio * 90 : 4}%`,
+                      background: count > 0
+                        ? `rgba(74, 158, 196, ${(0.26 + ratio * 0.64).toFixed(2)})`
+                        : "rgba(74, 158, 196, 0.10)",
+                    }}
+                  />
+                );
+              })}
+            </div>
+            <div className="activity-axis" aria-hidden="true">
+              <span>00</span>
+              <span>06</span>
+              <span>12</span>
+              <span>18</span>
+              <span>24</span>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="diary-toolbar">
         <button

@@ -12,6 +12,7 @@ import {
   executionForTrade,
   fmtChartTime,
   fmtDuration,
+  fmtHourRange,
   fmtMoney,
   fmtPnl,
   fmtPrice,
@@ -19,8 +20,10 @@ import {
   markersOutsideCandles,
   overallR,
   parseDiaryDrawings,
+  pluralRu,
   safeStats,
   timeStats,
+  tradeHourHistogram,
   tradeRef,
   traderFromSearch,
 } from "../src/trade/diary.ts";
@@ -576,5 +579,50 @@ describe("timeStats", () => {
     assert.equal(fmtSpan(0), "<1с");
     assert.equal(fmtSpan(-1), "—");
     assert.equal(fmtSpan(Number.NaN), "—");
+  });
+});
+
+describe("tradeHourHistogram", () => {
+  const at = (hour: number, minute = 0): number => Date.UTC(2026, 8, 5, hour, minute);
+
+  it("buckets entries by UTC hour and finds the peak", () => {
+    const h = tradeHourHistogram([
+      trade({ entry_time_ms: at(14, 5) }),
+      trade({ entry_time_ms: at(14, 45) }),
+      trade({ entry_time_ms: at(9) }),
+      trade({ entry_time_ms: at(23, 59) }),
+    ]);
+    assert.equal(h.total, 4);
+    assert.equal(h.counts[14], 2);
+    assert.equal(h.counts[9], 1);
+    assert.equal(h.counts[23], 1);
+    assert.equal(h.peak_hour, 14);
+    assert.equal(h.peak_count, 2);
+  });
+
+  it("breaks ties by the earliest hour and ignores bad stamps", () => {
+    const h = tradeHourHistogram([
+      trade({ entry_time_ms: at(18) }),
+      trade({ entry_time_ms: at(8) }),
+      trade({ entry_time_ms: 0 }),
+      trade({ entry_time_ms: Number.NaN }),
+    ]);
+    assert.equal(h.total, 2);
+    assert.equal(h.peak_hour, 8);
+    assert.equal(h.peak_count, 1);
+  });
+
+  it("fmtHourRange wraps midnight", () => {
+    assert.equal(fmtHourRange(14), "14:00–15:00");
+    assert.equal(fmtHourRange(23), "23:00–00:00");
+    assert.equal(fmtHourRange(0), "00:00–01:00");
+  });
+
+  it("pluralRu picks the Russian form", () => {
+    assert.equal(pluralRu(1, "сделка", "сделки", "сделок"), "сделка");
+    assert.equal(pluralRu(3, "сделка", "сделки", "сделок"), "сделки");
+    assert.equal(pluralRu(5, "сделка", "сделки", "сделок"), "сделок");
+    assert.equal(pluralRu(11, "сделка", "сделки", "сделок"), "сделок");
+    assert.equal(pluralRu(21, "сделка", "сделки", "сделок"), "сделка");
   });
 });

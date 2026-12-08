@@ -494,6 +494,48 @@ td, th { padding: 3px 4px; }
   padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
 }
 .diary-stat strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+
+/* "When do I trade": a 24-hour histogram of entry hours (UTC). */
+.diary-activity {
+  display: grid;
+  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: center;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background:
+    radial-gradient(120% 160% at 0% 0%, rgba(74, 158, 196, 0.11), transparent 55%),
+    var(--panel);
+}
+.diary-activity-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.diary-activity-peak {
+  font-size: 22px; font-weight: 600; line-height: 1.15;
+  color: var(--accent); font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 18px rgba(74, 158, 196, 0.35);
+}
+.diary-activity-sub { color: var(--muted); font-size: 12px; }
+.diary-activity-chart { min-width: 0; }
+.activity-bars {
+  display: flex; align-items: flex-end; gap: 3px;
+  height: 58px;
+}
+.activity-bar {
+  flex: 1 1 0; min-width: 0;
+  border-radius: 3px 3px 1px 1px;
+  transition: filter 120ms ease, background 120ms ease;
+}
+.activity-bar:hover { filter: brightness(1.3); }
+.activity-bar.peak { box-shadow: 0 0 12px rgba(74, 158, 196, 0.6); }
+.activity-axis {
+  display: flex; justify-content: space-between;
+  margin-top: 4px; color: var(--muted); font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 640px) {
+  .diary-activity { grid-template-columns: 1fr; gap: 8px; }
+}
 .diary-symbols { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .diary-toolbar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;

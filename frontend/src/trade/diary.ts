@@ -121,6 +121,56 @@ export function timeStats(trades: DiaryTrade[]): DiaryTimeStats {
   };
 }
 
+/** Trade entries grouped by UTC hour — the "when do I trade" panel. */
+export interface HourHistogram {
+  /** 24 buckets, index = UTC hour. */
+  counts: number[];
+  /** Hour with the most entries (earliest wins a tie). */
+  peak_hour: number;
+  peak_count: number;
+  total: number;
+}
+
+export function tradeHourHistogram(trades: DiaryTrade[]): HourHistogram {
+  const counts = Array.from({ length: 24 }, () => 0);
+  let total = 0;
+  for (const trade of trades) {
+    const at = trade.entry_time_ms;
+    if (!Number.isFinite(at) || at <= 0) continue;
+    const hour = new Date(at).getUTCHours();
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+    counts[hour] += 1;
+    total += 1;
+  }
+  let peak_hour = 0;
+  for (let hour = 1; hour < 24; hour += 1) {
+    if (counts[hour] > counts[peak_hour]) peak_hour = hour;
+  }
+  return { counts, peak_hour, peak_count: counts[peak_hour], total };
+}
+
+/** `"14:00–15:00"`, wrapping `23 → 00`. */
+export function fmtHourRange(hour: number): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  const h = ((Math.trunc(hour) % 24) + 24) % 24;
+  return `${pad(h)}:00–${pad((h + 1) % 24)}:00`;
+}
+
+/** Russian plural form: `pluralRu(5, "сделка", "сделки", "сделок")`. */
+export function pluralRu(
+  n: number,
+  one: string,
+  few: string,
+  many: string,
+): string {
+  const abs = Math.abs(n) % 100;
+  const last = abs % 10;
+  if (abs >= 11 && abs <= 14) return many;
+  if (last === 1) return one;
+  if (last >= 2 && last <= 4) return few;
+  return many;
+}
+
 /** Signed money with thousands separators (empty for non-finite). */
 export function fmtPnl(n: number): string {
   if (!Number.isFinite(n)) return "—";
