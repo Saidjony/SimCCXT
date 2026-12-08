@@ -558,257 +558,253 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         </div>
       )}
 
-      <div className="diary-toolbar">
-        <button
-          type="button"
-          className={"chip" + (overview ? " more" : "")}
-          title={overview
-            ? "Вернуться к просмотру выбранной сделки"
-            : "Показать всю монету: все свечи, сделки и уровни"}
-          onClick={() => {
-            setOverview((value) => !value);
-            setSelectedRef("");
-          }}
-        >
-          {overview ? "К сделкам" : "Общая картина"}
-        </button>
-        {symbols.length > 1 && (
-          <div className="diary-symbols">
-            {symbols.map((s) => (
-              <button
-                key={s}
-                type="button"
-                className={"chip" + (s === activeSymbol ? " more" : "")}
-                onClick={() => {
-                  setSymbol(s);
-                  setSelectedRef("");
-                  setOverview(false);
-                }}
-              >
-                {s}
-              </button>
-            ))}
+      <div className="diary-main">
+        <div className="diary-chart-col">
+          <div className="diary-toolbar">
+            <button
+              type="button"
+              className={"chip" + (overview ? " more" : "")}
+              title={overview
+                ? "Вернуться к просмотру выбранной сделки"
+                : "Показать всю монету: все свечи, сделки и уровни"}
+              onClick={() => {
+                setOverview((value) => !value);
+                setSelectedRef("");
+              }}
+            >
+              {overview ? "К сделкам" : "Общая картина"}
+            </button>
+            {symbols.length > 1 && (
+              <div className="diary-symbols">
+                {symbols.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className={"chip" + (s === activeSymbol ? " more" : "")}
+                    onClick={() => {
+                      setSymbol(s);
+                      setSelectedRef("");
+                      setOverview(false);
+                    }}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            )}
+            {drawings.length > 0 && (
+              <span className="lbl">уровней: {drawings.length}</span>
+            )}
           </div>
-        )}
-        {drawings.length > 0 && (
-          <span className="lbl">уровней: {drawings.length}</span>
-        )}
-      </div>
 
-      <DiaryChart
-        trades={trades}
-        positions={positions}
-        symbol={activeSymbol}
-        candles={candles}
-        drawings={drawings}
-        nearPrices={chartPrices}
-        overview={overview}
-        note={
-          chartLoading
-            ? `Загрузка свечей ${activeSymbol}…`
-            : candleError || offscreenNote
-        }
-        selectedRef={selectedRef}
-      />
+          <DiaryChart
+            trades={trades}
+            positions={positions}
+            symbol={activeSymbol}
+            candles={candles}
+            drawings={drawings}
+            nearPrices={chartPrices}
+            overview={overview}
+            note={
+              chartLoading
+                ? `Загрузка свечей ${activeSymbol}…`
+                : candleError || offscreenNote
+            }
+            selectedRef={selectedRef}
+          />
 
-      {selectedTrade && nearbyLevels.length > 0 && (
-        <div className="diary-note level-note">
-          Уровни рядом со сделкой:{" "}
-          {[...new Map(nearbyLevels.map((level) => [level.price, level])).values()]
-            .slice(0, 8)
-            .map((level) => `${fmtPrice(level.price)} (${levelKind(level.drawing)})`)
-            .join(" · ")}
-        </div>
-      )}
+          {selectedTrade && nearbyLevels.length > 0 && (
+            <div className="diary-note level-note">
+              Уровни рядом со сделкой:{" "}
+              {[...new Map(nearbyLevels.map((level) => [level.price, level])).values()]
+                .slice(0, 8)
+                .map((level) => `${fmtPrice(level.price)} (${levelKind(level.drawing)})`)
+                .join(" · ")}
+            </div>
+          )}
 
-      {(diary.criteria && Object.keys(diary.criteria).length > 0 || drawings.length > 0) && (
-        <div className="diary-meta">
-          <div className="lbl">Контекст графиков трейдера</div>
-          {diary.criteria && Object.keys(diary.criteria).length > 0 && (
-            <div className="diary-criteria">
-              {Object.entries(diary.criteria).map(([key, ids]) => (
-                <div key={key} className="diary-criteria-row">
-                  <span className="lbl">{key}:</span>
-                  {ids.map((id) => (
-                    <span key={id} className="chip">✓ {criterionLabel(id)}</span>
+          {(diary.criteria && Object.keys(diary.criteria).length > 0 || drawings.length > 0) && (
+            <div className="diary-meta">
+              <div className="lbl">Контекст графиков трейдера</div>
+              {diary.criteria && Object.keys(diary.criteria).length > 0 && (
+                <div className="diary-criteria">
+                  {Object.entries(diary.criteria).map(([key, ids]) => (
+                    <div key={key} className="diary-criteria-row">
+                      <span className="lbl">{key}:</span>
+                      {ids.map((id) => (
+                        <span key={id} className="chip">✓ {criterionLabel(id)}</span>
+                      ))}
+                    </div>
                   ))}
                 </div>
-              ))}
+              )}
+              {drawings.length > 0 && (
+                <div className="diary-drawings">
+                  {drawings.map((d) => (
+                    <span key={d.id} className="chip">
+                      {levelKind(d)}: {d.title.slice(0, 48)}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
-          {drawings.length > 0 && (
-            <div className="diary-drawings">
-              {drawings.map((d) => (
-                <span key={d.id} className="chip">
-                  {levelKind(d)}: {d.title.slice(0, 48)}
-                </span>
-              ))}
-            </div>
-          )}
+
         </div>
-      )}
 
-      {positions.length > 0 && (
-        <table className="grid-table diary-table">
-          <thead>
-            <tr>
-              <th>Открытая позиция</th>
-              <th>Сторона</th>
-              <th className="num" title="Размер позиции в деньгах: количество × цена марка">
-                Сумма
-              </th>
-              <th className="num">Вход</th>
-              <th className="num">Марк</th>
-              <th className="num">Unrealized</th>
-            </tr>
-          </thead>
-          <tbody>
-            {positions.map((p) => (
-              <tr key={p.symbol + p.entry_time_ms}>
-                <td>{p.symbol}</td>
-                <td className={p.side === "long" ? "pos" : "neg"}>
-                  {p.side === "long" ? "LONG" : "SHORT"}
-                </td>
-                <td
-                  className="num"
-                  title={`${fmtPrice(p.qty)} ${p.symbol.split("/")[0]} по марку`}
-                >
-                  {fmtMoney(p.qty * p.mark_price)}
-                </td>
-                <td className="num">{fmtPrice(p.entry_price)}</td>
-                <td className="num">{fmtPrice(p.mark_price)}</td>
-                <td className={"num" + (p.unrealized > 0 ? " pos" : p.unrealized < 0 ? " neg" : "")}>
-                  {fmtPnl(p.unrealized)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-
-      {sortedTrades.length === 0 ? (
-        <div className="diary-note">Закрытых сделок пока нет.</div>
-      ) : (
-        <div className="diary-table-scroll">
+        <aside className="diary-side">
+          {positions.length > 0 && (
           <table className="grid-table diary-table">
             <thead>
               <tr>
-                <th
-                  className="sortable"
-                  title="Сколько времени сделка была открыта (от входа до выхода)"
-                  onClick={() => setSort(toggleSort(sort, "duration"))}
-                >
-                  В сделке {sortLabel(sort, "duration")}
-                </th>
-                <th>Символ</th>
+                <th>Открытая позиция</th>
                 <th>Сторона</th>
-                <th
-                  className="num"
-                  title="Размер сделки в деньгах: количество × цена входа"
-                >
+                <th className="num" title="Размер позиции в деньгах: количество × цена марка">
                   Сумма
                 </th>
                 <th className="num">Вход</th>
-                <th className="num">Выход</th>
-                <th
-                  className="num sortable"
-                  onClick={() => setSort(toggleSort(sort, "pnl"))}
-                >
-                  PnL {sortLabel(sort, "pnl")}
-                </th>
-                <th
-                  className="num sortable"
-                  onClick={() => setSort(toggleSort(sort, "r"))}
-                >
-                  R {sortLabel(sort, "r")}
-                </th>
-                <th
-                  className="num"
-                  title="Максимальный ход цены в вашу пользу, пока сделка была открыта, в R от вашего риска"
-                >
-                  Было в +
-                </th>
-                <th
-                  className="num"
-                  title="Максимальный ход цены против вас до выхода, в R от вашего риска"
-                >
-                  Было в −
-                </th>
-                <th title="Как закрылась сделка: по своему стопу, по TP или вручную">Итог</th>
+                <th className="num">Марк</th>
+                <th className="num">Unrealized</th>
               </tr>
             </thead>
             <tbody>
-              {sortedTrades.map((t) => {
-                const ref = tradeRef(t);
-                const sel = ref === selectedRef;
-                // Only the charted symbol has bars loaded, so other symbols show
-                // "—" rather than a made-up excursion.
-                const review = reviewByRef.get(ref);
-                const notional = t.qty * t.entry_price;
-                const duration = Math.max(0, t.exit_time_ms - t.entry_time_ms);
-                // Square-root scale: the diary often mixes 10-minute trades
-                // with multi-hour ones. A linear bar would collapse every short
-                // trade to one pixel, hiding which of them ran longer; the
-                // square root keeps the order and still makes the longest fill
-                // the track.
-                const durationPct =
-                  maxDurationMs > 0
-                    ? Math.max(Math.sqrt(duration / maxDurationMs) * 100, 4)
-                    : 0;
-                return (
-                  <tr
-                    key={ref}
-                    className={sel ? "sel" : ""}
-                    onClick={() => {
-                      setOverview(false);
-                      setSelectedRef(sel ? "" : ref);
-                    }}
+              {positions.map((p) => (
+                <tr key={p.symbol + p.entry_time_ms}>
+                  <td>{p.symbol}</td>
+                  <td className={p.side === "long" ? "pos" : "neg"}>
+                    {p.side === "long" ? "LONG" : "SHORT"}
+                  </td>
+                  <td
+                    className="num"
+                    title={`${fmtPrice(p.qty)} ${p.symbol.split("/")[0]} по марку`}
                   >
-                    <td>
-                      <span className="duration-cell">
-                        <span>{fmtDuration(t.entry_time_ms, t.exit_time_ms)}</span>
-                        <span className="duration-track" aria-hidden="true">
-                          <span className="duration-fill" style={{ width: `${durationPct}%` }} />
-                        </span>
-                      </span>
-                    </td>
-                    <td>{t.symbol}</td>
-                    <td className={t.side === "long" ? "pos" : "neg"}>
-                      {t.side === "long" ? "LONG" : "SHORT"}
-                    </td>
-                    <td
-                      className="num"
-                      title={`${fmtPrice(t.qty)} ${t.symbol.split("/")[0]} по входу`}
-                    >
-                      {fmtMoney(notional)}
-                    </td>
-                    <td className="num">{fmtPrice(t.entry_price)}</td>
-                    <td className="num">{fmtPrice(t.exit_price)}</td>
-                    <td className={"num" + (t.pnl > 0 ? " pos" : t.pnl < 0 ? " neg" : "")}>
-                      {fmtPnl(t.pnl)}
-                    </td>
-                    <td className={"num" + (t.r > 0 ? " pos" : t.r < 0 ? " neg" : "")}>
-                      {(t.r > 0 ? "+" : "") + t.r.toFixed(2)}
-                    </td>
-                    {/* What the price actually did while the trade was open —
-                        in R when the entry had a stop (a defined risk), in
-                        percent otherwise; only the charted symbol has bars. */}
-                    <td className={"num" + ((review?.mfeR ?? 0) > 1 ? " pos" : "")}>
-                      {fmtExcursion(review?.mfeR ?? null, review?.mfePct ?? null, "+")}
-                    </td>
-                    <td className={"num" + ((review?.maeR ?? 0) > 1 ? " neg" : "")}>
-                      {fmtExcursion(review?.maeR ?? null, review?.maePct ?? null, "−")}
-                    </td>
-                    <td className={"exit-kind " + (review?.kind ?? "manual")}>
-                      {review ? KIND_LABEL[review.kind] : "—"}
-                    </td>
-                  </tr>
-                );
-              })}
+                    {fmtMoney(p.qty * p.mark_price)}
+                  </td>
+                  <td className="num">{fmtPrice(p.entry_price)}</td>
+                  <td className="num">{fmtPrice(p.mark_price)}</td>
+                  <td className={"num" + (p.unrealized > 0 ? " pos" : p.unrealized < 0 ? " neg" : "")}>
+                    {fmtPnl(p.unrealized)}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
-        </div>
-      )}
+        )}
+
+        {sortedTrades.length === 0 ? (
+          <div className="diary-note">Закрытых сделок пока нет.</div>
+        ) : (
+          <div className="diary-table-scroll">
+            <table className="grid-table diary-table">
+              <thead>
+                <tr>
+                  <th
+                    className="sortable"
+                    title="Сколько времени сделка была открыта (от входа до выхода)"
+                    onClick={() => setSort(toggleSort(sort, "duration"))}
+                  >
+                    В сделке {sortLabel(sort, "duration")}
+                  </th>
+                  <th>Сторона</th>
+                  <th
+                    className="num"
+                    title="Размер сделки в деньгах: количество × цена входа"
+                  >
+                    Сумма
+                  </th>
+                  <th
+                    className="num sortable"
+                    onClick={() => setSort(toggleSort(sort, "r"))}
+                  >
+                    R {sortLabel(sort, "r")}
+                  </th>
+                  <th
+                    className="num"
+                    title="Максимальный ход цены в вашу пользу, пока сделка была открыта, в R от вашего риска"
+                  >
+                    Было в +
+                  </th>
+                  <th
+                    className="num"
+                    title="Максимальный ход цены против вас до выхода, в R от вашего риска"
+                  >
+                    Было в −
+                  </th>
+                  <th title="Как закрылась сделка: по своему стопу, по TP или вручную">Итог</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedTrades.map((t) => {
+                  const ref = tradeRef(t);
+                  const sel = ref === selectedRef;
+                  // Only the charted symbol has bars loaded, so other symbols show
+                  // "—" rather than a made-up excursion.
+                  const review = reviewByRef.get(ref);
+                  const notional = t.qty * t.entry_price;
+                  const duration = Math.max(0, t.exit_time_ms - t.entry_time_ms);
+                  // Square-root scale: the diary often mixes 10-minute trades
+                  // with multi-hour ones. A linear bar would collapse every short
+                  // trade to one pixel, hiding which of them ran longer; the
+                  // square root keeps the order and still makes the longest fill
+                  // the track.
+                  const durationPct =
+                    maxDurationMs > 0
+                      ? Math.max(Math.sqrt(duration / maxDurationMs) * 100, 4)
+                      : 0;
+                  return (
+                    <tr
+                      key={ref}
+                      title={`${t.symbol} · PnL ${fmtPnl(t.pnl)} · вход ${fmtPrice(t.entry_price)} → выход ${fmtPrice(t.exit_price)}`}
+                      className={
+                        (sel ? "sel " : "") +
+                        (t.pnl > 0 ? "row-pos" : t.pnl < 0 ? "row-neg" : "")
+                      }
+                      onClick={() => {
+                        setOverview(false);
+                        setSelectedRef(sel ? "" : ref);
+                      }}
+                    >
+                      <td>
+                        <span className="duration-cell">
+                          <span>{fmtDuration(t.entry_time_ms, t.exit_time_ms)}</span>
+                          <span className="duration-track" aria-hidden="true">
+                            <span className="duration-fill" style={{ width: `${durationPct}%` }} />
+                          </span>
+                        </span>
+                      </td>
+                      <td className={t.side === "long" ? "pos" : "neg"}>
+                        {t.side === "long" ? "LONG" : "SHORT"}
+                      </td>
+                      <td
+                        className="num"
+                        title={`${fmtPrice(t.qty)} ${t.symbol.split("/")[0]} по входу`}
+                      >
+                        {fmtMoney(notional)}
+                      </td>
+                      <td className={"num" + (t.r > 0 ? " pos" : t.r < 0 ? " neg" : "")}>
+                        {(t.r > 0 ? "+" : "") + t.r.toFixed(2)}
+                      </td>
+                      {/* What the price actually did while the trade was open —
+                          in R when the entry had a stop (a defined risk), in
+                          percent otherwise; only the charted symbol has bars. */}
+                      <td className={"num" + ((review?.mfeR ?? 0) > 1 ? " pos" : "")}>
+                        {fmtExcursion(review?.mfeR ?? null, review?.mfePct ?? null, "+")}
+                      </td>
+                      <td className={"num" + ((review?.maeR ?? 0) > 1 ? " neg" : "")}>
+                        {fmtExcursion(review?.maeR ?? null, review?.maePct ?? null, "−")}
+                      </td>
+                      <td className={"exit-kind " + (review?.kind ?? "manual")}>
+                        {review ? KIND_LABEL[review.kind] : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        </aside>
+      </div>
     </div>
   );
 }

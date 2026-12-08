@@ -542,6 +542,37 @@ td, th { padding: 3px 4px; }
   margin-bottom: 8px;
 }
 .diary-toolbar .diary-symbols { margin-bottom: 0; }
+
+/* Chart left, trade log right: the review is a chart with a compact list,
+   not a table with a picture above it. */
+.diary-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(400px, 520px);
+  gap: 14px;
+  align-items: start;
+}
+.diary-chart-col { min-width: 0; }
+.diary-side {
+  min-width: 0;
+  max-height: clamp(480px, calc(100vh - 260px), 900px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.diary-side .diary-table { margin-bottom: 0; }
+.diary-side .diary-table-scroll {
+  max-height: none; overflow: visible; margin-bottom: 0;
+}
+.diary-side .duration-track { width: 36px; }
+/* Column widths for the trimmed log: time needs room for the bar, excursions
+   can stay narrow. */
+.diary-side .diary-table thead th:nth-child(1) { width: 23%; }
+.diary-side .diary-table thead th:nth-child(2) { width: 14%; }
+.diary-side .diary-table thead th:nth-child(3) { width: 16%; }
+.diary-side .diary-table thead th:nth-child(4) { width: 10%; }
+.diary-side .diary-table thead th:nth-child(5),
+.diary-side .diary-table thead th:nth-child(6) { width: 11%; }
+.diary-side .diary-table thead th:nth-child(7) { width: 15%; }
 .diary-link { color: var(--accent); text-decoration: none; }
 .diary-link:hover { text-decoration: underline; }
 .diary-chart-wrap { position: relative; margin-bottom: 10px; }
@@ -566,6 +597,16 @@ td, th { padding: 3px 4px; }
 .diary-table tbody tr.sel { background: rgba(74, 158, 196, 0.15); }
 .diary-table th.sortable { cursor: pointer; user-select: none; }
 .diary-table tbody tr { cursor: pointer; }
+/* PnL column is gone from the log, so keep the outcome readable as a thin
+   edge on the row: green for profit, red for a loss. */
+.diary-table tbody tr.row-pos { box-shadow: inset 3px 0 0 rgba(74, 222, 128, 0.5); }
+.diary-table tbody tr.row-neg { box-shadow: inset 3px 0 0 rgba(248, 113, 113, 0.5); }
+.diary-table tbody tr.sel,
+.diary-table tbody tr.row-pos.sel,
+.diary-table tbody tr.row-neg.sel {
+  background: rgba(74, 158, 196, 0.15);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 
 /* Duration cell: the time plus a small rectangle whose length is the trade's
    relative holding time (the longest displayed trade fills the track), so the
@@ -588,6 +629,12 @@ td, th { padding: 3px 4px; }
 .diary-meta { margin: 0 0 14px; display: flex; flex-direction: column; gap: 6px; }
 .diary-criteria, .diary-drawings { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .diary-criteria-row { display: flex; align-items: center; gap: 5px; }
+@media (max-width: 1100px) {
+  /* Not enough room for a side log: stack it under the chart again. */
+  .diary-main { grid-template-columns: 1fr; }
+  .diary-side { max-height: none; overflow: visible; }
+  .diary-side .diary-table-scroll { max-height: 360px; overflow-y: auto; }
+}
 @media (max-width: 720px) {
   .toprow { height: auto; min-height: 0; flex-direction: column; }
   .main { min-height: 100vh; }
