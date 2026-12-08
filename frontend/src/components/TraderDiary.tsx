@@ -111,7 +111,11 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const trades: DiaryTrade[] = diary?.trades ?? [];
   const positions: DiaryPosition[] = diary?.positions ?? [];
   const symbols = useMemo(() => (diary ? diarySymbols(diary) : []), [diary]);
-  const activeSymbol = symbol || diary?.symbol || symbols[0] || "";
+  // Prefer a symbol that actually has trades/positions: after a server
+  // restart the restored history can hold several symbols while the
+  // session's "current" symbol does not match any of them. Filtering by
+  // the session symbol then left the table empty.
+  const activeSymbol = symbol || (symbols.length > 0 ? symbols[0] : (diary?.symbol || ""));
 
   const visibleTrades = useMemo(
     () => (activeSymbol ? trades.filter((t) => t.symbol === activeSymbol) : trades),
