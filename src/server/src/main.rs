@@ -751,6 +751,37 @@ fn challenge_board_json(sessions: &HashMap<u64, Session>) -> Value {
     json!({ "type": "challenge_board", "board": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>() })
 }
 
+/// Rank duplicates of the same nick for the diary. A session that carries
+/// mirrored fills or drawings must beat the empty copy a reload or a server
+/// restart leaves behind, otherwise the review flips to an empty trader and
+/// the levels look lost. The tuple is `(has any content, total content,
+/// drawings)` so splits are broken by the richer ledger and then by levels.
+fn diary_rank(drawings: usize, orders: usize, fills: usize) -> (u8, usize, usize) {
+    let total = drawings + orders + fills;
+    (u8::from(total > 0), total, drawings)
+}
+
+/// Union of the drawings published by every session under one nick, richest
+/// session first, deduped by id. A reload publishes the current chart to the
+/// fresh session while the parked one keeps the rest, so a single
+/// `diary_meta` is not guaranteed to hold all of the trader's levels.
+fn merge_diary_drawings<'a>(metas: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for meta in metas {
+        let Some(list) = meta.get("drawings").and_then(Value::as_array) else {
+            continue;
+        };
+        for drawing in list {
+            let id = drawing.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() || seen.insert(id.to_string()) {
+                out.push(drawing.clone());
+            }
+        }
+    }
+    out
+}
+
 struct Engine {
     sessions: HashMap<u64, Session>,
     /// Sessions parked on disconnect (by token) for a page reload / reconnect.
@@ -1981,11 +2012,46 @@ impl Engine {
         // diary answer 404 right after leaving the terminal, and going back
         // then started a fresh session. Parked sessions still carry the full
         // mirror, so include them here.
-        let parked = self.detached.values().map(|detached| &detached.session);
-        for s in self.sessions.values().chain(parked) {
-            if s.nick != nick {
-                continue;
-            }
+        //
+        // A reload or a server restart can leave TWO sessions with the same
+        // nick: the parked one and a freshly created empty one. `HashMap`
+        // iteration order is arbitrary, so taking the first match made the
+        // diary flip between them; the empty copy has no drawings, and the
+        // trader saw their levels "disappear". Pick the richest session
+        // deterministically and merge the drawings from all of them.
+        let mut candidates: Vec<&Session> = self
+            .sessions
+            .values()
+            .chain(self.detached.values().map(|detached| &detached.session))
+            .filter(|s| s.nick == nick)
+            .collect();
+        if candidates.is_empty() {
+            let _ = reply.send(result);
+            return;
+        }
+        let drawing_count = |s: &Session| {
+            s.diary_meta
+                .get("drawings")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        };
+        candidates.sort_by(|a, b| {
+            diary_rank(drawing_count(a), a.seen_orders.len(), a.local_fills.len())
+                .cmp(&diary_rank(
+                    drawing_count(b),
+                    b.seen_orders.len(),
+                    b.local_fills.len(),
+                ))
+                // Stable tie-break: identical copies must not depend on the
+                // hash map's iteration order.
+                .then_with(|| a.token.cmp(&b.token))
+        });
+        let drawings = merge_diary_drawings(
+            candidates.iter().rev().map(|s| &s.diary_meta),
+        );
+        let s = *candidates.last().unwrap();
+        {
             let local = s.local_account.is_some();
             // Reconstruct each browser engine instance separately. Order ids
             // restart at 1 on every page load and a reloaded tab replays from
@@ -2150,6 +2216,24 @@ impl Engine {
                     "exit_reason": reason.unwrap_or(Value::Null),
                 }));
             }
+            // If the richest session's current coin has no drawings but the
+            // merged set does, open the review on the coin that actually has
+            // levels. Defaulting to the traded coin hid the trader's levels
+            // whenever they were drawn on another (not yet traded) coin.
+            let mut diary_symbol = s.symbol.clone();
+            let has_symbol = |sym: &str| {
+                drawings
+                    .iter()
+                    .any(|d| d.get("symbol").and_then(Value::as_str) == Some(sym))
+            };
+            if !has_symbol(&diary_symbol) {
+                if let Some(sym) = drawings
+                    .iter()
+                    .find_map(|d| d.get("symbol").and_then(Value::as_str))
+                {
+                    diary_symbol = sym.to_string();
+                }
+            }
             result = json!({
                 "type": "diary",
                 "nick": nick,
@@ -2202,11 +2286,14 @@ impl Engine {
                 "in_challenge": s.in_challenge,
                 // Client-pushed visual context: annotations the trader made on
                 // the charts + the criteria they enabled, for the review page.
-                "drawings": s.diary_meta["drawings"].clone(),
+                // Union across duplicate sessions: a reload can publish the
+                // drawings to the fresh session while the fills stay in the
+                // parked one.
+                "drawings": drawings,
                 "criteria": s.diary_meta["criteria"].clone(),
                 // Context for the chart: which series the diary page should
-                // load candles for (session's current selection).
-                "symbol": s.symbol,
+                // load candles for. Prefer the coin that carries the levels.
+                "symbol": diary_symbol,
                 "timeframe": s.timeframe,
                 "exchange": s.exchange,
                 "range": {
@@ -2215,7 +2302,6 @@ impl Engine {
                     "end_ms": s.range_end_ms,
                 },
             });
-            break;
         }
         let _ = reply.send(result);
     }
@@ -3554,6 +3640,35 @@ mod tests {
         assert_eq!(fill_identity(&btc), fill_identity(&btc.clone()));
         // A fill without an id is not merged at all.
         assert_eq!(fill_identity(&json!({ "symbol": "BTC/USDT" })), "");
+    }
+
+    #[test]
+    fn diary_rank_prefers_a_session_with_content() {
+        // An empty duplicate left by a reload/restart must never win over the
+        // session that actually holds the trader's fills or drawings.
+        assert!(diary_rank(0, 0, 0) < diary_rank(0, 16, 0));
+        assert!(diary_rank(0, 0, 0) < diary_rank(10, 0, 0));
+        // More total content wins first; drawings break the remaining tie.
+        assert!(diary_rank(0, 9, 0) < diary_rank(10, 0, 0));
+        assert!(diary_rank(5, 0, 0) < diary_rank(6, 0, 0));
+    }
+
+    #[test]
+    fn merge_diary_drawings_unions_sessions_and_dedupes_ids() {
+        // A reload publishes the current chart to the fresh session while the
+        // parked one keeps the other levels; the diary must show both exactly
+        // once, preferring the richest session's copy.
+        let fresh = json!({"drawings": [
+            {"id": "b", "symbol": "IDOL/USDT", "price": 0.03},
+            {"id": "c", "symbol": "XRP/USDT", "price": 1.1},
+        ]});
+        let parked = json!({"drawings": [
+            {"id": "a", "symbol": "IDOL/USDT", "price": 0.02},
+            {"id": "b", "symbol": "IDOL/USDT", "price": 0.03},
+        ]});
+        let merged = merge_diary_drawings([&fresh, &parked]);
+        let ids: Vec<&str> = merged.iter().filter_map(|d| d["id"].as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a"]);
     }
 
     #[test]

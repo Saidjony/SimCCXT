@@ -22,8 +22,10 @@ import { EXCHANGE_IDS } from "../types/protocol";
 import { apiUrl } from "../websocket/connection";
 import {
   chartWindows,
+  defaultDiarySymbol,
   diaryMarkers,
   diarySymbols,
+  drawingSymbols,
   executionForTrade,
   fmtChartTime,
   fmtDuration,
@@ -169,12 +171,27 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
 
   const trades: DiaryTrade[] = diary?.trades ?? [];
   const positions: DiaryPosition[] = diary?.positions ?? [];
-  const symbols = useMemo(() => (diary ? diarySymbols(diary) : []), [diary]);
-  // Prefer a symbol that actually has trades/positions: after a server
-  // restart the restored history can hold several symbols while the
-  // session's "current" symbol does not match any of them. Filtering by
-  // the session symbol then left the table empty.
-  const activeSymbol = symbol || (symbols.length > 0 ? symbols[0] : (diary?.symbol || ""));
+  const tradeSymbols = useMemo(() => (diary ? diarySymbols(diary) : []), [diary]);
+  const drawnSymbols = useMemo(() => (diary ? drawingSymbols(diary.drawings) : []), [diary]);
+  // Include coins that only carry drawings: a trader can mark levels before
+  // trading a coin, and without a chip those levels were unreachable.
+  const symbols = useMemo(() => {
+    const out = [...tradeSymbols];
+    for (const s of drawnSymbols) if (!out.includes(s)) out.push(s);
+    return out;
+  }, [tradeSymbols, drawnSymbols]);
+  // Prefer a coin that actually has levels/trades. Opening on a traded coin
+  // whose levels live on another coin made the drawings look lost.
+  const defaultSymbol = useMemo(
+    () => defaultDiarySymbol(
+      symbols,
+      new Set(drawnSymbols),
+      new Set(tradeSymbols),
+      diary?.symbol,
+    ),
+    [symbols, drawnSymbols, tradeSymbols, diary?.symbol],
+  );
+  const activeSymbol = symbol || defaultSymbol;
 
   // Levels the trader published for this coin. Legacy records (no symbol tag)
   // belong to the session's active coin, so they are only shown for it.

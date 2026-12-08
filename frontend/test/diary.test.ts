@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import {
   chartRange,
   chartWindows,
+  defaultDiarySymbol,
   diaryMarkers,
   diarySymbols,
+  drawingSymbols,
   executionForTrade,
   fmtChartTime,
   fmtDuration,
@@ -148,6 +150,54 @@ describe("diarySymbols", () => {
 
   it("is empty for an empty diary", () => {
     assert.deepEqual(diarySymbols(data()), []);
+  });
+});
+
+describe("drawingSymbols", () => {
+  it("lists the coins that carry tagged drawings", () => {
+    const raw = [
+      { id: "a", symbol: "IDOL/USDT" },
+      { id: "b", symbol: "XRP/USDT" },
+      { id: "c", symbol: "IDOL/USDT" },
+      { id: "legacy" },
+      { id: "bad", symbol: 42 },
+    ];
+    assert.deepEqual(drawingSymbols(raw), ["IDOL/USDT", "XRP/USDT"]);
+  });
+
+  it("returns nothing for a missing/garbage payload", () => {
+    assert.deepEqual(drawingSymbols(undefined), []);
+    assert.deepEqual(drawingSymbols({}), []);
+  });
+});
+
+describe("defaultDiarySymbol", () => {
+  const set = (...s: string[]): Set<string> => new Set(s);
+
+  it("prefers a coin that has both trades and drawings", () => {
+    assert.equal(
+      defaultDiarySymbol(
+        ["XRP/USDT", "IDOL/USDT"],
+        set("IDOL/USDT"),
+        set("XRP/USDT", "IDOL/USDT"),
+        "XRP/USDT",
+      ),
+      "IDOL/USDT",
+    );
+  });
+
+  it("opens on a coin that only has drawings rather than hiding the levels", () => {
+    // The trader drew levels on IDOL but only traded XRP: opening on XRP
+    // filtered every level out, which read as "the levels disappeared".
+    assert.equal(
+      defaultDiarySymbol(["XRP/USDT", "IDOL/USDT"], set("IDOL/USDT"), set("XRP/USDT"), "XRP/USDT"),
+      "IDOL/USDT",
+    );
+  });
+
+  it("falls back to a traded coin, then to the session symbol", () => {
+    assert.equal(defaultDiarySymbol(["XRP/USDT"], set(), set("XRP/USDT")), "XRP/USDT");
+    assert.equal(defaultDiarySymbol([], set(), set(), "SOL/USDT"), "SOL/USDT");
   });
 });
 

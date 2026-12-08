@@ -217,6 +217,43 @@ export function diarySymbols(diary: Pick<DiaryData, "trades" | "positions">): st
   return seen;
 }
 
+/** Coins that carry at least one tagged drawing, in first-seen order. */
+export function drawingSymbols(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen: string[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== "object") continue;
+    const symbol = (value as Record<string, unknown>).symbol;
+    if (typeof symbol === "string" && symbol && !seen.includes(symbol)) {
+      seen.push(symbol);
+    }
+  }
+  return seen;
+}
+
+/**
+ * Which coin the review opens on. Prefer one that has drawings (that is what
+ * the trader came to see), then one with trades, then the session's own
+ * symbol. The diary used to open on the first traded coin; when the levels
+ * were drawn on another coin — or the session's "current" coin did not match
+ * the trades — the drawings were filtered out and looked lost.
+ */
+export function defaultDiarySymbol(
+  symbols: string[],
+  drawings: ReadonlySet<string>,
+  trades: ReadonlySet<string>,
+  sessionSymbol?: string,
+): string {
+  return (
+    symbols.find((s) => drawings.has(s) && trades.has(s))
+    ?? symbols.find((s) => drawings.has(s))
+    ?? symbols.find((s) => trades.has(s))
+    ?? sessionSymbol
+    ?? symbols[0]
+    ?? ""
+  );
+}
+
 /**
  * Candle window for the diary chart. When the session's replay window is
  * available, the chart covers it entirely (more context than just the
