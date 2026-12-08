@@ -521,6 +521,25 @@ td, th { padding: 3px 4px; }
 .diary-table tbody tr.sel { background: rgba(74, 158, 196, 0.15); }
 .diary-table th.sortable { cursor: pointer; user-select: none; }
 .diary-table tbody tr { cursor: pointer; }
+
+/* Duration cell: the time plus a small rectangle whose length is the trade's
+   relative holding time (the longest displayed trade fills the track), so the
+   relative length of a trade is visible at a glance. */
+.duration-cell { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.duration-track {
+  flex: 0 0 auto;
+  width: 48px;
+  height: 6px;
+  border-radius: 2px;
+  background: #1b2330;
+  overflow: hidden;
+}
+.duration-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+}
 .diary-meta { margin: 0 0 14px; display: flex; flex-direction: column; gap: 6px; }
 .diary-criteria, .diary-drawings { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .diary-criteria-row { display: flex; align-items: center; gap: 5px; }

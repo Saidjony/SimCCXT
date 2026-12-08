@@ -271,6 +271,17 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return rows;
   }, [visibleTrades, sort]);
 
+  // Longest displayed trade: every duration bar is relative to it, so the
+  // rectangle length immediately shows which trade ran longer.
+  const maxDurationMs = useMemo(
+    () =>
+      sortedTrades.reduce(
+        (max, t) => Math.max(max, Math.max(0, t.exit_time_ms - t.entry_time_ms)),
+        0,
+      ),
+    [sortedTrades],
+  );
+
   // Per-trade post-mortem for the charted symbol: how far price went the
   // trader's way before it hit them, and whether the exit followed their rule.
   // Reuses the same logic as the review panel so both agree. `riskUsdt` keeps
@@ -471,7 +482,6 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         <Stat label="Лучшая" value={fmtPnl(stats.best)} tone={stats.best} />
         <Stat label="Худшая" value={fmtPnl(stats.worst)} tone={stats.worst} />
         <Stat label="Ср. R" value={(stats.avg_r > 0 ? "+" : "") + stats.avg_r.toFixed(2)} tone={stats.avg_r} />
-        <Stat label="Комиссии" value={fmtPnl(-Math.abs(stats.fees))} tone={-Math.abs(stats.fees)} />
       </div>
 
       <div className="diary-toolbar">
@@ -640,18 +650,17 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 </th>
                 <th
                   className="num"
-                  title="Максимальный ход цены в вашу пользу, пока сделка была открыта, в R от вашего риска (без комиссии на выходе)"
+                  title="Максимальный ход цены в вашу пользу, пока сделка была открыта, в R от вашего риска"
                 >
                   Было в +
                 </th>
                 <th
                   className="num"
-                  title="Максимальный ход цены против вас до выхода, в R от вашего риска (без комиссии на выходе)"
+                  title="Максимальный ход цены против вас до выхода, в R от вашего риска"
                 >
                   Было в −
                 </th>
                 <th title="Как закрылась сделка: по своему стопу, по TP или вручную">Итог</th>
-                <th className="num">Комиссия</th>
               </tr>
             </thead>
             <tbody>
@@ -662,6 +671,16 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 // "—" rather than a made-up excursion.
                 const review = reviewByRef.get(ref);
                 const notional = t.qty * t.entry_price;
+                const duration = Math.max(0, t.exit_time_ms - t.entry_time_ms);
+                // Square-root scale: the diary often mixes 10-minute trades
+                // with multi-hour ones. A linear bar would collapse every short
+                // trade to one pixel, hiding which of them ran longer; the
+                // square root keeps the order and still makes the longest fill
+                // the track.
+                const durationPct =
+                  maxDurationMs > 0
+                    ? Math.max(Math.sqrt(duration / maxDurationMs) * 100, 4)
+                    : 0;
                 return (
                   <tr
                     key={ref}
@@ -671,7 +690,14 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                       setSelectedRef(sel ? "" : ref);
                     }}
                   >
-                    <td>{fmtDuration(t.entry_time_ms, t.exit_time_ms)}</td>
+                    <td>
+                      <span className="duration-cell">
+                        <span>{fmtDuration(t.entry_time_ms, t.exit_time_ms)}</span>
+                        <span className="duration-track" aria-hidden="true">
+                          <span className="duration-fill" style={{ width: `${durationPct}%` }} />
+                        </span>
+                      </span>
+                    </td>
                     <td>{t.symbol}</td>
                     <td className={t.side === "long" ? "pos" : "neg"}>
                       {t.side === "long" ? "LONG" : "SHORT"}
@@ -702,7 +728,6 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                     <td className={"exit-kind " + (review?.kind ?? "manual")}>
                       {review ? KIND_LABEL[review.kind] : "—"}
                     </td>
-                    <td className="num">{fmtPnl(-Math.abs(t.fee))}</td>
                   </tr>
                 );
               })}
