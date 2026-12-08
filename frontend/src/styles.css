@@ -169,7 +169,19 @@ body {
 /* Panel toggle: the free space of the bar goes here, so the button always sits
    on the right edge (and an error message stays next to the controls it came
    from instead of stealing the gap). */
-.side-toggle { padding: 3px 9px; flex: 0 0 auto; margin-left: auto; }
+.topbar-account {
+  margin-left: auto; flex: 0 0 auto;
+  display: flex; align-items: center; gap: 8px;
+}
+.topbar-balance {
+  display: flex; align-items: baseline; gap: 6px;
+  padding: 3px 10px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--panel); white-space: nowrap;
+}
+.topbar-balance strong {
+  color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.side-toggle { padding: 3px 9px; flex: 0 0 auto; }
 .card {
   background: linear-gradient(180deg, #161e2b 0%, var(--panel) 100%);
   border: 1px solid var(--line);
@@ -394,17 +406,9 @@ td, th { padding: 3px 4px; }
 .chartwrap { display: flex; flex-direction: column; }
 .chart { flex: 1 1 auto; min-height: 0; height: auto; }
 .chart-workspace {
-  display: grid; grid-template-rows: minmax(0, 1fr) 8px minmax(0, 1fr);
-  gap: 3px; width: 100%; height: 100%; min-height: 0;
+  display: grid; grid-template-rows: minmax(0, 1fr);
+  gap: 0; width: 100%; height: 100%; min-height: 0;
 }
-.chart-workspace-bottom {
-  display: grid; grid-template-columns: minmax(0, 1fr) 8px minmax(0, 1fr);
-  gap: 3px; min-width: 0; min-height: 0;
-}
-.chart-workspace-maximized {
-  display: block; height: calc(100vh - 41px); min-height: 500px;
-}
-.chart-workspace-maximized > .chart-pane { height: 100%; }
 .chart-pane {
   display: flex; flex-direction: column; min-width: 0; min-height: 0;
   overflow: hidden; border: 1px solid var(--line); border-radius: 8px;
@@ -422,25 +426,8 @@ td, th { padding: 3px 4px; }
   text-overflow: ellipsis; white-space: nowrap;
 }
 .chart-pane-head .tf-select { margin-left: auto; }
-.chart-maximize { padding: 2px 7px; font-size: 16px; line-height: 1; }
 .chart-pane-body { position: relative; flex: 1 1 auto; min-height: 0; }
 .chart-pane-main > .chartwrap { height: 100%; min-height: 0; }
-.chart-workspace-divider {
-  position: relative; z-index: 10; display: flex; align-items: center;
-  justify-content: center; touch-action: none; outline: none;
-  color: #536276; background: transparent; cursor: row-resize;
-}
-.chart-workspace-divider::after {
-  content: ""; display: block; border-radius: 4px;
-  background: #344154; transition: background 120ms ease, box-shadow 120ms ease;
-}
-.chart-workspace-divider.horizontal::after { width: 54px; height: 3px; }
-.chart-workspace-divider.vertical { cursor: col-resize; }
-.chart-workspace-divider.vertical::after { width: 3px; height: 48px; }
-.chart-workspace-divider:hover::after,
-.chart-workspace-divider:focus-visible::after {
-  background: var(--accent); box-shadow: 0 0 10px rgba(74, 158, 196, 0.5);
-}
 .mini-chart { width: 100%; height: 100%; }
 .mini-chart-status, .mini-chart-criteria {
   position: absolute; z-index: 4; top: 8px; left: 8px; pointer-events: none;
@@ -653,9 +640,7 @@ td, th { padding: 3px 4px; }
 @media (max-width: 720px) {
   .toprow { height: auto; min-height: 0; flex-direction: column; }
   .main { min-height: 100vh; }
-  .chart-workspace { height: 100vh; min-height: 0; grid-template-rows: minmax(0, 1fr) 8px minmax(0, 1fr); }
-  .chart-workspace-bottom { grid-template-columns: minmax(0, 1fr) 8px minmax(0, 1fr); }
-  .chart-workspace-maximized { height: calc(100vh - 36px); min-height: 400px; }
+  .chart-workspace { height: 100vh; min-height: 0; grid-template-rows: minmax(0, 1fr); }
 }
 
 /* Cold series being downloaded on the background loader (engine stays live). */

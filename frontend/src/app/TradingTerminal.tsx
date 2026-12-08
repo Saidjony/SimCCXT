@@ -9,7 +9,7 @@ import { ChallengeCard } from "../components/ChallengeCard";
 import { OrderPanel } from "../components/OrderPanel";
 import { BottomTerminal } from "../components/Panels";
 import type { ExchangeId } from "../types/protocol";
-import { EXCHANGE_IDS } from "../types/protocol";
+import { EXCHANGE_IDS, formatMoney } from "../types/protocol";
 import { subscribeSim, sendSim, warmMarketData } from "../websocket/connection";
 import { store } from "../state/store";
 
@@ -33,6 +33,22 @@ function ConnBadge(): JSX.Element {
         {reconnects > 0 ? " · retries " + reconnects : ""}
       </span>
     </>
+  );
+}
+
+/** Total account balance, kept in the topbar for when the side rail is hidden. */
+function BalanceBadge(): JSX.Element {
+  const account = useSim((s) => s.account);
+  const equity = account?.equity;
+  return (
+    <span
+      className="topbar-balance"
+      title="Общий баланс счёта: свободные средства плюс позиции по текущим ценам"
+    >
+      <span className="lbl">Общий баланс</span>
+      <strong>{equity !== undefined && Number.isFinite(equity) ? formatMoney(equity) : "—"}</strong>
+      <span className="lbl">USDT</span>
+    </span>
   );
 }
 
@@ -183,17 +199,20 @@ export function TradingTerminal(): JSX.Element {
         )}
         <TopbarTools />
         <ReplayControls />
-        {/* The toggle is last and takes the bar's free space (see .side-toggle),
-            so it always lands on the right edge. */}
+        {/* Balance + toggle share the bar's free space (see .topbar-account),
+            so both stay pinned to the right edge. */}
         {error && <span className="err">{error}</span>}
-        <button
-          className="btn b-dim side-toggle"
-          onClick={toggleSide}
-          title={sideHidden ? "Показать боковую панель" : "Скрыть боковую панель"}
-          aria-label="Скрыть/показать боковую панель"
-        >
-          ☰
-        </button>
+        <div className="topbar-account">
+          <BalanceBadge />
+          <button
+            className="btn b-dim side-toggle"
+            onClick={toggleSide}
+            title={sideHidden ? "Показать боковую панель" : "Скрыть боковую панель"}
+            aria-label="Скрыть/показать боковую панель"
+          >
+            ☰
+          </button>
+        </div>
       </header>
       <div className="toprow">
         <main className="main">
