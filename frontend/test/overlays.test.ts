@@ -7,6 +7,7 @@ import {
   calcQty,
   riskAtStop,
   priceAxisFormat,
+  drawingPadding,
   priceTick,
   countBars,
   formatChangePct,
@@ -363,6 +364,26 @@ describe("priceTick", () => {
       precision: 5,
       minMove: 0.00001,
     });
+  });
+});
+
+describe("drawingPadding", () => {
+  it("keeps a cheap coin's axis near its price, not at -1..1", () => {
+    // The bug: a fixed padding of 1 gave IDOL/USDT (~0.02) an axis of roughly
+    // [-1, 1], so the 1h/1d panes showed the candles as a flat line after
+    // switching from XRP.
+    const padding = drawingPadding(0.0195, 0.0208);
+    assert.ok(padding < 0.001, `padding ${padding} must stay a fraction of the price`);
+    assert.ok(0.0208 + padding < 0.03, "the axis must remain around 0.02");
+  });
+
+  it("stays relative for expensive assets too", () => {
+    const padding = drawingPadding(79_000, 80_000);
+    assert.ok(padding > 10 && padding < 1_000, `padding ${padding} scales with the price`);
+  });
+
+  it("still separates a single flat price from zero", () => {
+    assert.ok(drawingPadding(0.02, 0.02) > 0);
   });
 });
 

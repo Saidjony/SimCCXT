@@ -334,6 +334,17 @@ export function priceAxisFormat(
   return { precision, minMove };
 }
 
+/**
+ * Extra price padding so a drawing that sits just outside the bars stays in
+ * view. The floor is RELATIVE to the price: an absolute `1` (the old rule)
+ * turned a $0.02 coin into a ~[-1, 1] axis where the candles collapsed to a
+ * flat line — most visible in the 1h/1d panes after switching to a cheap coin.
+ */
+export function drawingPadding(minValue: number, maxValue: number): number {
+  const span = Math.abs(maxValue - minValue);
+  return Math.max(span * 0.04, Math.abs(maxValue) * 0.001, 1e-12);
+}
+
 /** Formats candle OHLC without discarding the precision present in the data. */
 export function formatPriceValue(value: number): string {
   const [significand, exponentText] = value.toString().toLowerCase().split("e");

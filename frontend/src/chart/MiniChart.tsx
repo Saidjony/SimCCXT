@@ -11,7 +11,7 @@ import type { CandleRow } from "../types/protocol";
 import type { Drawing } from "../state/store";
 import { chartCriteriaKey, getState, useSim } from "../state/store";
 import { criterionLabel } from "../trade/criteria";
-import { nearestCandleTime, priceAxisFormat } from "./overlays";
+import { nearestCandleTime, drawingPadding, priceAxisFormat } from "./overlays";
 import { watchAdaptivePriceAxis } from "./adaptivePriceAxis";
 import { ChartCriteriaPicker } from "./ChartCriteriaPicker";
 import { DrawingEngine } from "./primitives/engine";
@@ -337,7 +337,7 @@ function autoscaleForDrawings(
   if (extraPrices.length === 0) return base;
   const minValue = Math.min(base?.priceRange?.minValue ?? Infinity, ...extraPrices);
   const maxValue = Math.max(base?.priceRange?.maxValue ?? -Infinity, ...extraPrices);
-  const padding = Math.max((maxValue - minValue) * 0.04, Math.abs(maxValue) * 0.0001, 1);
+  const padding = drawingPadding(minValue, maxValue);
   return {
     priceRange: { minValue: minValue - padding, maxValue: maxValue + padding },
     margins: base?.margins,
