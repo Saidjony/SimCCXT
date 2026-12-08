@@ -38,6 +38,7 @@ import { priceAxisFormat } from "../chart/overlays";
 import { buildReview } from "../trade/review";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
+import { resolveExchange } from "../market/exchanges";
 import { TIMEFRAME_MS, timeframeOr } from "../market/timeframes";
 import type { ExitKind, ReviewRow } from "../trade/review";
 
@@ -63,6 +64,41 @@ function fmtExcursion(r: number | null, pct: number | null, sign: "+" | "−"): 
 interface SortState {
   by: "time" | "duration" | "r" | "pnl";
   dir: "asc" | "desc";
+}
+
+/**
+ * Remember which venue lists a symbol, so opening the diary again does not
+ * re-probe every exchange. The restored history can hold symbols that are no
+ * longer in the watchlist, so this is the only durable hint of their venue.
+ */
+const VENUE_BY_SYMBOL_KEY = "simccxt.venue-by-symbol.v1";
+
+function rememberedVenues(): Record<string, ExchangeId> {
+  try {
+    const raw = window.localStorage.getItem(VENUE_BY_SYMBOL_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, ExchangeId> = {};
+    for (const [symbol, venue] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof venue === "string" && EXCHANGE_IDS.includes(venue as ExchangeId)) {
+        out[symbol] = venue as ExchangeId;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function rememberVenue(symbol: string, venue: ExchangeId): void {
+  try {
+    const map = rememberedVenues();
+    if (map[symbol] === venue) return;
+    map[symbol] = venue;
+    window.localStorage.setItem(VENUE_BY_SYMBOL_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable: the in-memory series cache still helps this load.
+  }
 }
 
 /**
@@ -224,7 +260,10 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     // server only told us which symbol/timeframe/range the trader replayed.
     const timeframe = timeframeOr(diary.timeframe, "5m");
     const venue = (diary.exchange ?? "binance") as ExchangeId;
-    const target = EXCHANGE_IDS.includes(venue) ? venue : "binance";
+    const sessionVenue = EXCHANGE_IDS.includes(venue) ? venue : "binance";
+    // Prefer the venue already learned for this symbol (it may not be the
+    // session's venue, e.g. a restored IDOL/USDT trade on BingX).
+    const target = rememberedVenues()[activeSymbol] ?? sessionVenue;
     // No trades on this symbol: one small window at the reveal point instead
     // of the session's whole history.
     const anchor =
@@ -234,20 +273,30 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         ? windows
         : [{ start_ms: anchor - 6 * 3_600_000, end_ms: anchor + 6 * 3_600_000 }];
     const load = async (): Promise<CandleRow[]> => {
-      const groups = await Promise.allSettled(
-        plan.map((w) => loadBaseBars(target, activeSymbol, w.start_ms, w.end_ms)),
-      );
-      const byTime = new Map<number, CandleRow>();
-      for (const group of groups) {
-        if (group.status !== "fulfilled") continue;
-        for (const row of group.value) byTime.set(row[0], row);
-      }
-      const base = [...byTime.values()].sort((a, b) => a[0] - b[0]);
-      if (base.length === 0) {
-        const failed = groups.find((g) => g.status === "rejected");
-        if (failed && failed.status === "rejected" && failed.reason instanceof Error) {
-          throw failed.reason;
+      const collectBase = async (venue: ExchangeId): Promise<CandleRow[]> => {
+        const groups = await Promise.allSettled(
+          plan.map((w) => loadBaseBars(venue, activeSymbol, w.start_ms, w.end_ms)),
+        );
+        const byTime = new Map<number, CandleRow>();
+        for (const group of groups) {
+          if (group.status !== "fulfilled") continue;
+          for (const row of group.value) byTime.set(row[0], row);
         }
+        return [...byTime.values()].sort((a, b) => a[0] - b[0]);
+      };
+      // The session's venue is only where the picker pointed. A restored
+      // history can hold trades of another symbol that lives elsewhere (e.g.
+      // IDOL/USDT only exists on BingX). When the session venue has no bars
+      // for this symbol, find the venue that lists it and load from there.
+      let base = await collectBase(target);
+      if (base.length === 0) {
+        const resolved = await resolveExchange(activeSymbol, target);
+        if (resolved && resolved !== target) {
+          rememberVenue(activeSymbol, resolved);
+          base = await collectBase(resolved);
+        }
+      }
+      if (base.length === 0) {
         throw new Error(`нет свечей ${activeSymbol} за этот период`);
       }
       return aggregateCandles(base, timeframe);
