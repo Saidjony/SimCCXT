@@ -39,14 +39,20 @@ function ConnBadge(): JSX.Element {
 function BalanceBadge(): JSX.Element {
   const account = useSim((s) => s.account);
   const serverNick = useSim((s) => s.serverNick);
+  const board = useSim((s) => s.board);
   const [fromServer, setFromServer] = useState<number | null>(null);
-  const equity = account?.equity;
 
-  // The local engine needs bars before it can rebuild the account. Until that
-  // first snapshot the read-only trader card is the only place that already
-  // includes the mirrored trades, so the topbar is not stuck on "—".
+  // Every page load starts a FRESH local engine: its account knows the initial
+  // capital plus only the trades made since. The server reconstructs realized
+  // PnL from the mirrored fill history, so the board row (and the HTTP trader
+  // card) already includes the whole track record. Prefer that number or the
+  // topbar would keep claiming the untouched starting capital.
+  const mine = board.find((entry) => entry.nick === serverNick);
+  const boardEquity =
+    mine && Number.isFinite(mine.equity) ? mine.equity : undefined;
+
   useEffect(() => {
-    if (equity !== undefined && Number.isFinite(equity)) {
+    if (boardEquity !== undefined) {
       setFromServer(null);
       return;
     }
@@ -60,22 +66,26 @@ function BalanceBadge(): JSX.Element {
         const value = (body as { equity?: unknown }).equity;
         if (alive && typeof value === "number" && Number.isFinite(value)) setFromServer(value);
       } catch {
-        // Keep the last known value; the local engine will replace it.
+        // Keep the last known value; the board push will replace it.
       }
     };
     void load();
-    const timer = window.setInterval(load, 10000);
+    // The board carries the same number and refreshes on every fill; this is
+    // only the bridge between a fresh page and the first board push.
+    const timer = window.setInterval(load, 5000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [serverNick, equity]);
+  }, [serverNick, boardEquity]);
 
-  const shown = equity !== undefined && Number.isFinite(equity) ? equity : fromServer;
+  const localEquity =
+    account?.equity !== undefined && Number.isFinite(account.equity) ? account.equity : undefined;
+  const shown = boardEquity ?? fromServer ?? localEquity;
   return (
     <span
       className="topbar-balance"
-      title="Общий баланс счёта в USDT: свободные средства плюс позиции по текущим ценам"
+      title="Общий баланс счёта в USDT: капитал плюс реализованный и нереализованный PnL по всем сделкам"
     >
       <span className="lbl">Баланс</span>
       <strong>{shown != null && Number.isFinite(shown) ? formatMoney(shown) : "—"}</strong>

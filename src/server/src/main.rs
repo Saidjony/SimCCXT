@@ -720,7 +720,11 @@ fn challenge_board_json(sessions: &HashMap<u64, Session>) -> Value {
             snap["pnl"]["realized"].as_f64().unwrap_or(0.0)
         };
         let unrealized = snap["pnl"]["unrealized"].as_f64().unwrap_or(0.0);
-        let equity = if local {
+        // The account engine holds a 1M USDT margin buffer; that is NOT the
+        // trader's balance. Once the session has challenge capital, equity is
+        // always capital + PnL — including before the browser sends its first
+        // local mirror, so a fresh tab does not show 1,000,000.
+        let equity = if local || s.capital_usdt > 0.0 {
             s.capital_usdt + realized + unrealized
         } else {
             snap["equity"].as_f64().unwrap_or(0.0)
@@ -2445,7 +2449,9 @@ impl Engine {
                 snap["pnl"]["realized"].as_f64().unwrap_or(0.0)
             };
             let unrealized = snap["pnl"]["unrealized"].as_f64().unwrap_or(0.0);
-            let equity = if local {
+            // Same rule as the board: the engine's 1M buffer is not the
+            // trader's balance once challenge capital is set.
+            let equity = if local || s.capital_usdt > 0.0 {
                 s.capital_usdt + realized + unrealized
             } else {
                 snap["equity"].as_f64().unwrap_or(0.0)
@@ -4795,6 +4801,9 @@ mod tests {
         assert_eq!(rows[0]["nick"], "A");
         assert_eq!(rows[0]["risk"], 10.0);
         assert_eq!(rows[0]["capital"], 1000.0);
+        // The engine's 1M margin buffer must never leak into the trader's
+        // balance before the browser sends its first local mirror.
+        assert_eq!(rows[0]["equity"], 1000.0);
 
         eng.handle_command(1, challenge_cmd(false, None));
         assert!(!eng.sessions[&1].in_challenge);
