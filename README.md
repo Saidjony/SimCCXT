@@ -23,7 +23,7 @@ A browser terminal on top of the same Rust engine compiled to WebAssembly:
 three-panel chart workspace, replay transport, drawings, criteria, a deal
 ticket with a mandatory stop, a shared challenge board and a post-trade diary.
 
-- **Chart workspace** — main chart + two independent charts (5m/1h/1d by
+- **Chart workspace** — main chart + two independent charts (1h/1d by
   default), draggable split, per-chart timeframe, expand to full screen.
   Lightweight Charts primitives only: no HTML/SVG overlay.
 - **Volume profile** over the visible range, 64 levels, POC marked.
@@ -34,13 +34,24 @@ ticket with a mandatory stop, a shared challenge board and a post-trade diary.
   market/limit/stop entries, post-only/IOC/FOK; a reduce-only stop is armed
   after every entry fill and removed with the position.
 - **Challenge** — passwordless nick, fixed risk, live board of PnL and R.
-- **Diary** — read-only review of every round trip: entry/exit markers, R,
-  maximum favourable/adverse excursion (capped at the protective level that
-  actually closed the trade), exit verdict and fees.
+- **Coins from the venues** — the add-coin box suggests pairs from the live
+  Binance/Bybit/OKX/BingX listings and remembers which venue lists each coin.
+  `PEPE`, `PEPEUSDT`, `PEPE-USDT`, `PEPE_USDT` and `PEPE/USDT` all resolve the
+  same pair.
+- **Account** — the topbar keeps the total balance for the whole track record,
+  and one tab trades at a time: a second tab takes the session over while the
+  first pauses behind an overlay.
+- **Diary** — read-only review of every round trip on a 5-minute chart:
+  entry/exit markers, R, maximum favourable/adverse excursion (capped at the
+  protective level that actually closed the trade), size, duration and exit
+  verdict.
 
 ![trader diary](docs/screenshots/diary.png)
 
-![fills with zero fees](docs/screenshots/trades.png)
+The market list is built from what the venues actually list, so a coin that is
+missing from one exchange is still found on another:
+
+![coin catalogue in the add-coin box](docs/screenshots/coins.png)
 
 ## Quick start
 
@@ -49,7 +60,8 @@ diary API. (The server also opens `port + 1` as a local-only alias for the
 vite dev flow; the built terminal never uses it.)
 
 Needs Rust (a `rustup` toolchain — the wasm target is installed on demand) and
-Node 18+ (a current LTS release).
+Node 22.6+ (the tests strip TypeScript types with `node --test`; a current LTS
+is recommended).
 
 ```bash
 cargo build --release -p simccxt-server
@@ -130,13 +142,13 @@ src/order-engine    matching (market/limit, partial fills, post-only, IOC/FOK)
 src/portfolio       positions, cross/isolated margin, liquidation
 src/wallet          balances, realized/unrealized PnL, fees, funding
 src/wasm            Web Worker adapter for the same Exchange
-src/server          sessions + diary/challenge mirror (NO market data)
+src/server          sessions, diary/challenge mirror, market-data proxy fallback
 ```
 
 ```
 venue REST ──▶ browser cache (OPFS + IndexedDB) ──▶ Rust/WASM Exchange (Worker)
                                                         │
-server (sessions, challenge, diary) ◀── throttled account/fill mirror
+server (sessions, challenge, diary, market fallback) ◀── throttled account/fill mirror
 ```
 
 - **The server holds no coin data.** Every tab downloads 5m bars from the
@@ -146,6 +158,9 @@ server (sessions, challenge, diary) ◀── throttled account/fill mirror
 - **One connection = one isolated session** (account, series, clock). Every
   event carries `to`, so users never see each other's state; disconnect
   destroys the session.
+- **One tab owns the session.** Opening the terminal in another tab takes the
+  token over: the server tells the old socket it was superseded, ignores its
+  later commands, and the first tab pauses behind a "continue here" overlay.
 - **Only the series on screen is replayed.** Switching coin or timeframe
   unloads the previous series, so off-screen stops cannot fire.
 - **The trash deletes a coin everywhere.** It clears the chart's drawings and
@@ -197,14 +212,23 @@ server (sessions, challenge, diary) ◀── throttled account/fill mirror
   window is never fetched twice; a stale window fetches only trailing bars.
 - The watchlist is warmed in the background one coin at a time to respect the
   venue's per-IP rate limit.
-- **Fallback when the venue is unreachable.** Some networks (region/IP blocks,
-  corporate proxies, CORS) cannot reach `api.binance.com` from the browser.
-  The direct request is always tried first; only if it fails, the page asks its
-  own server for that one page (`/api/market/klines`, `/api/market/ticker`) and
-  the server forwards it to the venue. The server stores nothing, and the venue
-  is an enum — a request can never point it at an arbitrary URL. Rate limits
-  (429/418) are never rerouted, because the server shares the same venue
-  budget.
+- **The add-coin box knows what is listed.** Each venue's public all-tickers
+  list is downloaded once (USDT/USDC pairs only), merged and cached in
+  `localStorage` for 6 hours. Typing a symbol shows real matches with their
+  venue, and picking one adds it without probing every exchange. If the
+  catalogue is empty or stale, the box falls back to probing all four venues
+  in parallel and remembers the one that answered.
+- **Binance has a region-free mirror.** `api.binance.com` answers HTTP 451 in
+  some countries, so Binance requests try `data-api.binance.vision` first and
+  fall back to the canonical host.
+- **Fallback when every host is unreachable.** Some networks (corporate
+  proxies, CORS) cannot reach a venue from the browser at all. The direct
+  request is always tried first; only if it fails, the page asks its own server
+  for that one page (`/api/market/klines`, `/api/market/ticker`) and the server
+  forwards it to the venue — using the same Binance mirror. The server stores
+  nothing, and the venue is an enum — a request can never point it at an
+  arbitrary URL. Rate limits (429/418) are never rerouted, because the server
+  shares the same venue budget.
 - Removing a coin deletes only that coin's cache. Browsers without OPFS fall
   back to memory.
 - The server binds to `127.0.0.1` by default. For remote access run it with
@@ -220,7 +244,7 @@ cargo build --release --workspace
 
 cd frontend
 npm run build               # wasm + tsc + vite  (bun works too)
-npm test                    # pure protocol/math tests
+npm test                    # frontend tests (node --test on .ts sources)
 ```
 
 ## Troubleshooting
