@@ -694,7 +694,13 @@ fn ledger_totals(
 /// Leaderboard JSON over challenge participants, sorted by R desc.
 /// Deliberately NO `to`: the per-socket writer forwards it to everyone.
 fn challenge_board_json(sessions: &HashMap<u64, Session>) -> Value {
-    let mut rows: Vec<(f64, Value)> = Vec::new();
+    // ONE row per nick. A second tab (or a page whose session token was lost)
+    // logs in with the stored nick and keeps its own live session, so the same
+    // trader can be online twice; listing both made the leaderboard and the
+    // topbar counter show "two traders" with the same name. Keep the richer
+    // copy — more mirrored trades, then the higher equity — so the real tab
+    // wins over the freshly created empty one.
+    let mut best: HashMap<String, (usize, f64, String, f64, Value)> = HashMap::new();
     for s in sessions.values() {
         if !s.in_challenge {
             continue;
@@ -731,22 +737,39 @@ fn challenge_board_json(sessions: &HashMap<u64, Session>) -> Value {
         } else {
             r_of(pnl, s.risk_usdt).unwrap_or(0.0)
         };
-        rows.push((
-            r,
-            json!({
-                "nick": s.nick,
-                "risk": s.risk_usdt,
-                "capital": s.capital_usdt,
-                "realized": realized,
-                "unrealized": unrealized,
-                "pnl": pnl,
-                "r": (r * 100.0).round() / 100.0,
-                "equity": (equity * 100.0).round() / 100.0,
-                "trades": trades,
-                "symbol": s.symbol,
-            }),
-        ));
+        let row = json!({
+            "nick": s.nick,
+            "risk": s.risk_usdt,
+            "capital": s.capital_usdt,
+            "realized": realized,
+            "unrealized": unrealized,
+            "pnl": pnl,
+            "r": (r * 100.0).round() / 100.0,
+            "equity": (equity * 100.0).round() / 100.0,
+            "trades": trades,
+            "symbol": s.symbol,
+        });
+        let candidate = (trades, equity, s.token.clone(), r, row);
+        match best.get(&s.nick) {
+            Some(current) => {
+                let better = candidate.0 > current.0
+                    || (candidate.0 == current.0 && candidate.1 > current.1)
+                    || (candidate.0 == current.0
+                        && candidate.1 == current.1
+                        && candidate.2 < current.2);
+                if better {
+                    best.insert(s.nick.clone(), candidate);
+                }
+            }
+            None => {
+                best.insert(s.nick.clone(), candidate);
+            }
+        }
     }
+    let mut rows: Vec<(f64, Value)> = best
+        .into_values()
+        .map(|(_, _, _, r, value)| (r, value))
+        .collect();
     rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     json!({ "type": "challenge_board", "board": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>() })
 }
@@ -2404,48 +2427,72 @@ impl Engine {
     fn handle_traders(&self, reply: oneshot::Sender<Value>) {
         // All online participants (richer than the public board: equity and
         // realized figures come straight from the engine's snapshots).
-        let mut rows: Vec<(f64, String, Value)> = self
-            .sessions
-            .values()
-            .map(|s| {
-                let snap = s
-                    .local_account
-                    .clone()
-                    .unwrap_or_else(|| s.ex.account_snapshot());
-                let local = s.local_account.is_some();
-                let realized = if local {
-                    s.local_realized
-                } else {
-                    snap["pnl"]["realized"].as_f64().unwrap_or(0.0)
-                };
-                let unrealized = snap["pnl"]["unrealized"].as_f64().unwrap_or(0.0);
-                let equity = if local {
-                    s.capital_usdt + realized + unrealized
-                } else {
-                    snap["equity"].as_f64().unwrap_or(0.0)
-                };
-                let pnl = realized + unrealized;
-                let trades = s.seen_orders.len();
-                let r = if local {
-                    s.local_r
-                } else {
-                    r_of(pnl, s.risk_usdt).unwrap_or(0.0)
-                };
-                let value = json!({
-                    "nick": s.nick,
-                    "in_challenge": s.in_challenge,
-                    "risk_usdt": s.risk_usdt,
-                    "capital_usdt": s.capital_usdt,
-                    "symbol": s.symbol,
-                    "timeframe": s.timeframe,
-                    "equity": equity,
-                    "realized": realized,
-                    "unrealized": unrealized,
-                    "pnl": pnl,
-                    "r": r,
-                    "trades": trades,
-                });
-                (r, s.nick.clone(), value)
+        //
+        // ONE row per nick, same as the board: a second tab creates a second
+        // session under the same stored nick. Keep the richer copy (more
+        // mirrored trades, then the higher equity) so the trader is not listed
+        // twice and the diary link opens their real session.
+        let mut best: HashMap<String, (usize, f64, String, f64, Value)> = HashMap::new();
+        for s in self.sessions.values() {
+            let snap = s
+                .local_account
+                .clone()
+                .unwrap_or_else(|| s.ex.account_snapshot());
+            let local = s.local_account.is_some();
+            let realized = if local {
+                s.local_realized
+            } else {
+                snap["pnl"]["realized"].as_f64().unwrap_or(0.0)
+            };
+            let unrealized = snap["pnl"]["unrealized"].as_f64().unwrap_or(0.0);
+            let equity = if local {
+                s.capital_usdt + realized + unrealized
+            } else {
+                snap["equity"].as_f64().unwrap_or(0.0)
+            };
+            let pnl = realized + unrealized;
+            let trades = s.seen_orders.len();
+            let r = if local {
+                s.local_r
+            } else {
+                r_of(pnl, s.risk_usdt).unwrap_or(0.0)
+            };
+            let value = json!({
+                "nick": s.nick,
+                "in_challenge": s.in_challenge,
+                "risk_usdt": s.risk_usdt,
+                "capital_usdt": s.capital_usdt,
+                "symbol": s.symbol,
+                "timeframe": s.timeframe,
+                "equity": equity,
+                "realized": realized,
+                "unrealized": unrealized,
+                "pnl": pnl,
+                "r": r,
+                "trades": trades,
+            });
+            let candidate = (trades, equity, s.token.clone(), r, value);
+            match best.get(&s.nick) {
+                Some(current) => {
+                    let better = candidate.0 > current.0
+                        || (candidate.0 == current.0 && candidate.1 > current.1)
+                        || (candidate.0 == current.0
+                            && candidate.1 == current.1
+                            && candidate.2 < current.2);
+                    if better {
+                        best.insert(s.nick.clone(), candidate);
+                    }
+                }
+                None => {
+                    best.insert(s.nick.clone(), candidate);
+                }
+            }
+        }
+        let mut rows: Vec<(f64, String, Value)> = best
+            .into_values()
+            .map(|(_, _, _, r, value)| {
+                let nick = value["nick"].as_str().unwrap_or_default().to_string();
+                (r, nick, value)
             })
             .collect();
         // Deterministic order: most R first, ties broken by nick.
@@ -4760,6 +4807,37 @@ mod tests {
             "risk cannot be changed after a round starts"
         );
         assert_eq!(eng.sessions[&1].risk_usdt, 10.0);
+    }
+
+    /// A second tab logs in with the same stored nick, so the engine really
+    /// does hold two live sessions under one name. The leaderboard and the
+    /// traders API must list the trader once and pick the session that carries
+    /// the mirrored trades, not the freshly created empty copy.
+    #[test]
+    fn one_nick_is_listed_once_on_the_board_and_the_traders_api() {
+        let (tx, _rx) = broadcast::channel::<String>(64);
+        let mut eng = Engine::new(tx);
+        for id in [1u64, 2] {
+            eng.handle_command(id, login_cmd("Двойник"));
+            eng.handle_command(id, challenge_cmd(true, Some(10.0)));
+        }
+        assert_eq!(eng.sessions.len(), 2, "two tabs, two live sessions");
+        let real = eng.sessions.get_mut(&1).expect("first tab");
+        real.seen_orders.insert("o1".into());
+        real.seen_orders.insert("o2".into());
+
+        let board = challenge_board_json(&eng.sessions);
+        let rows = board["board"].as_array().expect("board array");
+        assert_eq!(rows.len(), 1, "one nick must render one row");
+        assert_eq!(rows[0]["nick"], "Двойник");
+        assert_eq!(rows[0]["trades"], 2, "the richer session wins");
+
+        let (reply_tx, reply_rx) = oneshot::channel::<Value>();
+        eng.handle_traders(reply_tx);
+        let traders = reply_rx.blocking_recv().expect("traders reply");
+        let rows = traders["traders"].as_array().expect("traders array");
+        assert_eq!(rows.len(), 1, "one nick must render one trader");
+        assert_eq!(rows[0]["trades"], 2, "the richer session wins");
     }
 
     /// A `local_sync` as the browser sends it (the local-engine mode).
