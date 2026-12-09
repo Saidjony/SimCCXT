@@ -12,7 +12,12 @@ import type {
 import { EXCHANGE_IDS, applyCandleDelta, protectionSymbol } from "../types/protocol";
 import { CRITERIA } from "../trade/criteria";
 import { isTimeframe, type Timeframe } from "../market/timeframes";
+import { normalizeSymbol } from "../market/symbols";
 import { DEFAULT_DRAW_COLOR, normalizeDrawColor } from "../chart/palette";
+
+// Persisted watchlists and saved sessions were always validated in the
+// canonical `BASE/QUOTE` form; this stays the single implementation.
+export { normalizeSymbol };
 
 // Visual-only drawing objects. Never sent to Rust, never trade signals.
 // - ray:      horizontal level starting at t0 (1 click), rendered as overlay
@@ -95,7 +100,6 @@ const DEFAULT_WATCHLIST: Array<{ symbol: string; flagged: boolean }> = [
   { symbol: "SOL/USDT", flagged: false },
   { symbol: "XRP/USDT", flagged: false },
 ];
-const SYMBOL_RE = /^[A-Z0-9]{2,12}\/[A-Z0-9]{2,12}$/;
 
 function defaultReplayWindow(): ReplayWindow {
   const end = Date.now();
@@ -194,11 +198,6 @@ function persistTimeframe(timeframe: Timeframe): void {
   } catch {
     // keep it for this page load
   }
-}
-
-export function normalizeSymbol(raw: string): string | null {
-  const s = raw.trim().toUpperCase().replace(/\s+/g, "");
-  return SYMBOL_RE.test(s) ? s : null;
 }
 
 function loadWatchlist(): CoinEntry[] {

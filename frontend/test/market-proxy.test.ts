@@ -204,7 +204,7 @@ describe("market fallback proxy", () => {
     assert.ok(hits >= 2); // first hit was the throttle, then the retry
   });
 
-  it("resolves a new coin on the selected venue, then the rest of the ladder", async () => {
+  it("probes the venues in parallel and picks the first success in order", async () => {
     const calls: string[] = [];
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
@@ -212,7 +212,8 @@ describe("market fallback proxy", () => {
       // The server fallback is not available in this test: a direct miss is a
       // miss for that venue.
       if (url.includes("127.0.0.1")) throw new TypeError("proxy offline");
-      if (url.includes("api.binance.com")) {
+      if (url.includes("binance")) {
+        // Both Binance hosts answer "this pair does not exist".
         return new Response(JSON.stringify({ code: -1121, msg: "Invalid symbol" }), { status: 200 });
       }
       if (url.includes("api.bybit.com")) {
@@ -225,12 +226,12 @@ describe("market fallback proxy", () => {
     }) as typeof fetch;
 
     assert.equal(await resolveExchange("XYZ/USDT", "binance"), "okx");
-    // Selected venue first, then the rest in order; BingX is never asked once
-    // OKX answered.
-    assert.ok(calls[0].includes("api.binance.com"));
+    // Every venue is probed at once (a blocked one must not add seconds), and
+    // the selected venue wins the tie when several list the coin.
+    assert.ok(calls.some((url) => url.includes("data-api.binance.vision")));
     assert.ok(calls.some((url) => url.includes("api.bybit.com")));
     assert.ok(calls.some((url) => url.includes("okx.com")));
-    assert.ok(!calls.some((url) => url.includes("bingx.com")));
+    assert.ok(calls.some((url) => url.includes("bingx.com")));
   });
 
   it("walks OKX history backwards, page by page", async () => {
@@ -266,7 +267,8 @@ describe("market fallback proxy", () => {
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
       calls.push(url);
-      if (url.startsWith("https://api.binance.com/")) {
+      if (url.startsWith("https://data-api.binance.vision/")
+        || url.startsWith("https://api.binance.com/")) {
         throw new TypeError("Failed to fetch");
       }
       assert.ok(url.startsWith(`${ORIGIN}/api/market/klines?`));
@@ -282,9 +284,52 @@ describe("market fallback proxy", () => {
 
     assert.equal(rows.length, 1);
     assert.equal(rows[0][4], 100.5);
+    // The mirror first, then the canonical host, then our server.
+    assert.equal(calls.length, 3);
+    assert.ok(calls[0].startsWith("https://data-api.binance.vision/"));
+    assert.ok(calls[1].startsWith("https://api.binance.com/"));
+    assert.ok(calls[2].startsWith(`${ORIGIN}/api/market/klines?`));
+  });
+
+  it("uses the Binance public mirror instead of the region-blocked host", async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      assert.ok(url.startsWith("https://data-api.binance.vision/"));
+      return new Response(binancePage(1), { status: 200 });
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "binance",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+    });
+
+    assert.equal(rows.length, 1);
+    assert.equal(calls.length, 1);
+  });
+
+  it("falls back to api.binance.com when the mirror itself is down", async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.startsWith("https://data-api.binance.vision/")) {
+        throw new TypeError("mirror offline");
+      }
+      assert.ok(url.startsWith("https://api.binance.com/"));
+      return new Response(binancePage(1), { status: 200 });
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "binance",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+    });
+
+    assert.equal(rows.length, 1);
     assert.equal(calls.length, 2);
-    assert.ok(calls[0].startsWith("https://api.binance.com/"));
-    assert.ok(calls[1].startsWith(`${ORIGIN}/api/market/klines?`));
   });
 
   it("never reroutes a rate limit: that is not an outage", async () => {
@@ -323,7 +368,7 @@ describe("market fallback proxy", () => {
       }),
       (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        assert.match(message, /нет связи с api\.binance\.com/);
+        assert.match(message, /нет связи с (data-api\.binance\.vision|api\.binance\.com)/);
         assert.match(message, /через сервер тоже не вышло/);
         return true;
       },
@@ -339,13 +384,16 @@ describe("market fallback proxy", () => {
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
       calls.push(url);
-      if (url.startsWith("https://api.binance.com/")) throw new TypeError("Failed to fetch");
+      if (url.startsWith("https://data-api.binance.vision/")
+        || url.startsWith("https://api.binance.com/")) {
+        throw new TypeError("Failed to fetch");
+      }
       return new Response(JSON.stringify({ price: "123.45" }), { status: 200 });
     }) as typeof fetch;
 
     assert.equal(await downloadTicker("binance", "BTC/USDT"), 123.45);
-    assert.equal(calls.length, 2);
-    assert.ok(calls[1].startsWith(`${ORIGIN}/api/market/ticker?`));
+    assert.equal(calls.length, 3);
+    assert.ok(calls[2].startsWith(`${ORIGIN}/api/market/ticker?`));
   });
 });
 

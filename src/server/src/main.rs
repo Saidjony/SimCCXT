@@ -3123,7 +3123,10 @@ fn ticker_url(query: &TickerQuery) -> String {
     let (base, quote) = parse_pair(&query.symbol).expect("validated pair");
     match query.venue {
         Venue::Binance => {
-            format!("https://api.binance.com/api/v3/ticker/price?symbol={base}{quote}")
+            // The public market-data mirror answers from countries where
+            // `api.binance.com` returns HTTP 451 (restricted location). The
+            // browser tries the same host first.
+            format!("https://data-api.binance.vision/api/v3/ticker/price?symbol={base}{quote}")
         }
         Venue::Bybit => format!(
             "https://api.bybit.com/v5/market/tickers?category=spot&symbol={base}{quote}"
@@ -3153,7 +3156,7 @@ fn kline_url(query: &KlineQuery) -> String {
     let pair = format!("{base}{quote}");
     match query.venue {
         Venue::Binance => format!(
-            "https://api.binance.com/api/v3/klines?symbol={pair}&interval=5m&limit={}&startTime={}&endTime={}",
+            "https://data-api.binance.vision/api/v3/klines?symbol={pair}&interval=5m&limit={}&startTime={}&endTime={}",
             query.limit, query.start_ms, query.end_ms
         ),
         Venue::Bybit => format!(
@@ -5422,7 +5425,7 @@ mod tests {
         );
         assert_eq!(
             kline_url(&query),
-            "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=1000&startTime=1000&endTime=2000"
+            "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=1000&startTime=1000&endTime=2000"
         );
     }
 

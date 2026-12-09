@@ -1,10 +1,15 @@
-import { useState } from "react";
-import { getState, normalizeSymbol, quoteKey, store, useSim } from "../state/store";
+import { useEffect, useMemo, useState } from "react";
+import { getState, quoteKey, store, useSim } from "../state/store";
 import type { CoinEntry, MarketQuote } from "../state/store";
 import { subscribeSim, warmMarketData } from "../websocket/connection";
 import { evictSeries } from "../market/provider";
-import { resolveExchange } from "../market/exchanges";
+import { scanVenues } from "../market/exchanges";
+import { loadCatalog, readCatalogCache, searchCatalog } from "../market/catalog";
+import type { CatalogEntry } from "../market/catalog";
+import { parseSymbolInput } from "../market/symbols";
+import { rememberedVenue, rememberVenue } from "../market/venues";
 import { clearLocalSymbol } from "../replay/localEngine";
+import type { ExchangeId } from "../types/protocol";
 
 /** Outline/filled flag: the "pinned" marker for a watchlist coin. */
 function FlagIcon({ filled }: { filled: boolean }): JSX.Element {
@@ -99,6 +104,28 @@ export function CoinList(): JSX.Element {
   const [input, setInput] = useState("");
   const [formErr, setFormErr] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
+  const [catalog, setCatalog] = useState<CatalogEntry[]>(() => readCatalogCache() ?? []);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState(0);
+
+  // The catalog is a nicety: an empty/failed load must never block the box,
+  // which still resolves a symbol by probing the venues directly.
+  useEffect(() => {
+    let alive = true;
+    void loadCatalog()
+      .then((entries) => {
+        if (alive) setCatalog(entries);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const suggestions = useMemo(
+    () => (suggestOpen ? searchCatalog(catalog, input, 8) : []),
+    [catalog, input, suggestOpen],
+  );
 
   const switchTo = (sym: string): void => {
     if (sym === symbol) return;
@@ -134,10 +161,37 @@ export function CoinList(): JSX.Element {
     }
   };
 
+  /** Which venue to use for a catalog hit: a remembered one first, then the
+   *  picker's venue, then whatever the catalog saw. */
+  const venueFor = (entry: CatalogEntry): ExchangeId => {
+    const remembered = rememberedVenue(entry.symbol);
+    if (remembered && entry.venues.includes(remembered)) return remembered;
+    if (entry.venues.includes(exchange)) return exchange;
+    return entry.venues[0];
+  };
+
+  const commit = (norm: string, venue: ExchangeId): boolean => {
+    if (store.addCoin(norm, venue) === null) {
+      setFormErr("такая монета уже в списке");
+      return false;
+    }
+    rememberVenue(norm, venue);
+    setInput("");
+    setSuggestOpen(false);
+    setFormErr(null);
+    // Warm the new coin in the background (5m only; 1h/1d are aggregated
+    // locally). The chart on screen keeps playing: switching the engine away
+    // and back to "preload" a coin would reset the replay clock for nothing.
+    warmMarketData([{ symbol: norm, exchange: venue }]);
+    return true;
+  };
+
   const add = async (): Promise<void> => {
-    const norm = normalizeSymbol(input);
+    // Accept `PEPE`, `PEPEUSDT`, `PEPE-USDT`, `PEPE/USDT`, `1000PEPE` — a
+    // listed coin must not be rejected over its spelling.
+    const norm = parseSymbolInput(input);
     if (!norm) {
-      setFormErr("формат: BASE/QUOTE, напр. DOGE/USDT");
+      setFormErr("не понял символ — например DOGE или DOGE/USDT");
       return;
     }
     if (getState().watchlist.some((entry) => entry.symbol === norm)) {
@@ -145,27 +199,35 @@ export function CoinList(): JSX.Element {
       return;
     }
     setFormErr(null);
+    // A catalog hit was verified by its venue minutes/hours ago: commit it
+    // immediately instead of probing four exchanges again.
+    const known = catalog.find((entry) => entry.symbol === norm);
+    if (known) {
+      commit(norm, venueFor(known));
+      return;
+    }
     setResolving(true);
     try {
       // Resolve ONLY the new symbol. Existing rows keep their venue and their
       // downloaded files, even when the picker is on a venue that lacks it.
-      const target = await resolveExchange(norm, exchange);
-      if (!target) {
-        setFormErr(`${norm} не найдена ни на одной бирже`);
+      const scan = await scanVenues(norm, exchange);
+      if (!scan.exchange) {
+        setFormErr(
+          scan.reachable.length === 0
+            ? "нет связи ни с одной биржей — проверьте интернет или VPN и повторите"
+            : `${norm} нет ни на одной бирже`,
+        );
         return;
       }
-      if (store.addCoin(norm, target) === null) {
-        setFormErr("такая монета уже в списке");
-        return;
-      }
-      setInput("");
-      // Warm the new coin in the background (5m only; 1h/1d are aggregated
-      // locally). The chart on screen keeps playing: switching the engine away
-      // and back to "preload" a coin would reset the replay clock for nothing.
-      warmMarketData([{ symbol: norm, exchange: target }]);
+      commit(norm, scan.exchange);
     } finally {
       setResolving(false);
     }
+  };
+
+  const pickSuggestion = (entry: CatalogEntry): void => {
+    setFormErr(null);
+    commit(entry.symbol, venueFor(entry));
   };
 
   const flagged = watchlist.filter((c) => c.flagged);
@@ -219,28 +281,83 @@ export function CoinList(): JSX.Element {
           </div>
         )}
       </div>
-      <div className="coin-add">
-        <input
-          value={input}
-          placeholder="DOGE/USDT"
-          aria-label="добавить монету"
-          onChange={(e) => {
-            setInput(e.target.value);
-            setFormErr(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void add();
-          }}
-          disabled={resolving}
-        />
-        <button
-          className="btn b-acc"
-          onClick={() => void add()}
-          title="добавить монету"
-          disabled={resolving}
-        >
-          {resolving ? "…" : "+"}
-        </button>
+      <div className="coin-add-wrap">
+        <div className="coin-add">
+          <input
+            value={input}
+            placeholder="DOGE или DOGE/USDT"
+            aria-label="добавить монету"
+            onChange={(e) => {
+              setInput(e.target.value);
+              setFormErr(null);
+              setSuggestOpen(true);
+              setActiveSuggestion(0);
+            }}
+            onFocus={() => setSuggestOpen(true)}
+            onBlur={() => setSuggestOpen(false)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" && suggestions.length > 0) {
+                e.preventDefault();
+                setActiveSuggestion((index) => Math.min(index + 1, suggestions.length - 1));
+                return;
+              }
+              if (e.key === "ArrowUp" && suggestions.length > 0) {
+                e.preventDefault();
+                setActiveSuggestion((index) => Math.max(index - 1, 0));
+                return;
+              }
+              if (e.key === "Escape") {
+                setSuggestOpen(false);
+                return;
+              }
+              if (e.key !== "Enter") return;
+              const pick = suggestions[activeSuggestion];
+              if (pick) {
+                e.preventDefault();
+                pickSuggestion(pick);
+              } else {
+                void add();
+              }
+            }}
+            disabled={resolving}
+          />
+          <button
+            className="btn b-acc"
+            onClick={() => void add()}
+            title="добавить монету"
+            disabled={resolving}
+          >
+            {resolving ? "…" : "+"}
+          </button>
+        </div>
+        {suggestions.length > 0 && (
+          <div className="coin-suggest" role="listbox">
+            {suggestions.map((entry, index) => (
+              <button
+                key={entry.symbol}
+                type="button"
+                role="option"
+                aria-selected={index === activeSuggestion}
+                className={"coin-suggest-row" + (index === activeSuggestion ? " on" : "")}
+                // Keep focus in the input: blur would close the list before
+                // the click lands.
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => setActiveSuggestion(index)}
+                onClick={() => pickSuggestion(entry)}
+              >
+                <span className="coin-suggest-name">{entry.symbol}</span>
+                <span className="coin-suggest-venues">
+                  {entry.venues.map((venue) => venue.toUpperCase()).join(" · ")}
+                </span>
+                <span className="coin-suggest-px">
+                  {entry.last > 0
+                    ? entry.last.toLocaleString("en-US", { maximumSignificantDigits: 8 })
+                    : "—"}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {resolving && <div className="status">ищу биржу для {input.trim().toUpperCase()}…</div>}
       {formErr && <div className="err">{formErr}</div>}
