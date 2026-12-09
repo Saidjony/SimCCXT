@@ -813,6 +813,10 @@ struct Engine {
     sessions: HashMap<u64, Session>,
     /// Sessions parked on disconnect (by token) for a page reload / reconnect.
     detached: HashMap<String, Detached>,
+    /// Sockets whose session was taken over by another tab. Their commands are
+    /// ignored instead of lazily creating a second session (a second tab shares
+    /// the browser token, so it must own the one session).
+    superseded: std::collections::HashSet<u64>,
     /// Per-socket delivery channels: directed events never enter the shared
     /// broadcast ring (which would clone every snapshot for every client).
     clients: HashMap<u64, tokio::sync::mpsc::Sender<String>>,
@@ -1166,6 +1170,7 @@ impl Engine {
         Engine {
             sessions: HashMap::new(),
             detached: HashMap::new(),
+            superseded: std::collections::HashSet::new(),
             clients: HashMap::new(),
             out,
             allow_net: false,
@@ -1295,6 +1300,13 @@ impl Engine {
     }
 
     fn handle_command(&mut self, to: u64, cmd: ClientCmd) {
+        // Another tab took this socket's session over. Ignore anything it
+        // still has in flight: a late command must not lazily create a fresh
+        // session (which would put a ghost trader on the board). A deliberate
+        // re-attach lifts the flag inside `attach`.
+        if self.superseded.contains(&to) && !matches!(&cmd, ClientCmd::Attach { .. }) {
+            return;
+        }
         // Every event is collected first and sent after the match: the
         // session borrow must end before self.send_all.
         let mut evs: Vec<Value> = Vec::new();
@@ -1491,7 +1503,7 @@ impl Engine {
                 evs.push(json!({ "type": "pong" }));
             }
             ClientCmd::Attach { token, request_id } => {
-                let restored = self.attach(to, token.clone());
+                let (restored, superseded) = self.attach(to, token.clone());
                 let s = self.session(to);
                 s.fed = s.ex.live_len(&s.symbol, &s.timeframe);
                 s.last_account_push = std::time::Instant::now();
@@ -1521,6 +1533,11 @@ impl Engine {
                     evs.push(snapshot_json(s, None));
                 }
                 board_push |= rejoined;
+                if let Some(old_id) = superseded {
+                    // The previous tab is still connected. Tell it to pause so
+                    // two tabs never trade the same session.
+                    self.send_to(old_id, json!({ "type": "session_takeover" }));
+                }
                 log!(
                     "[engine] #{to} attach {} -> {}",
                     if token.is_empty() { "(none)" } else { "token" },
@@ -2337,10 +2354,12 @@ impl Engine {
         match job {
             EngineJob::Command { client_id, cmd } => self.handle_command(client_id, cmd),
             EngineJob::Connect { client_id, tx } => {
+                self.superseded.remove(&client_id);
                 self.clients.insert(client_id, tx);
             }
             EngineJob::Disconnect { client_id } => {
                 self.clients.remove(&client_id);
+                self.superseded.remove(&client_id);
                 if let Some(s) = self.sessions.remove(&client_id) {
                     // A page reload closes the socket and reconnects within
                     // milliseconds. Park the session (account, orders, clock,
@@ -2391,17 +2410,21 @@ impl Engine {
         }
     }
 
-    /// Restore (or bind) a session token. Returns `true` when an existing
-    /// session was resumed, so the caller can tell the client to adopt it.
-    fn attach(&mut self, to: u64, token: String) -> bool {
+    /// Restore (or bind) a session token. Returns `(restored, superseded)`,
+    /// where `superseded` is the live socket the token was taken from (another
+    /// tab), so the caller can tell that tab to pause.
+    fn attach(&mut self, to: u64, token: String) -> (bool, Option<u64>) {
         let token = token.trim().to_string();
         if token.is_empty() || token.len() > 128 {
-            return false;
+            return (false, None);
         }
+        // A socket that re-attaches is no longer superseded: it is claiming
+        // the session again.
+        self.superseded.remove(&to);
         // Re-attach on a live socket (StrictMode remount / duplicate frame):
         // the session under this id is already ours.
         if self.sessions.get(&to).is_some_and(|s| s.token == token) {
-            return true;
+            return (true, None);
         }
         // Takeover race: the new socket may attach before the old socket's
         // disconnect job is processed. Move the live session to the new id.
@@ -2414,18 +2437,19 @@ impl Engine {
             if let Some(mut s) = self.sessions.remove(&old_id) {
                 s.last_step = std::time::Instant::now();
                 self.sessions.insert(to, s);
-                return true;
+                self.superseded.insert(old_id);
+                return (true, Some(old_id));
             }
         }
         if let Some(parked) = self.detached.remove(&token) {
             let mut s = parked.session;
             s.last_step = std::time::Instant::now();
             self.sessions.insert(to, s);
-            return true;
+            return (true, None);
         }
         let s = self.session(to);
         s.token = token;
-        false
+        (false, None)
     }
 
     fn handle_traders(&self, reply: oneshot::Sender<Value>) {
@@ -4695,6 +4719,40 @@ mod tests {
         let state = take_session_state(&mut rx);
         assert!(state["restored"].as_bool().unwrap());
         assert_eq!(eng.sessions.len(), 1);
+    }
+
+    #[test]
+    fn second_tab_takes_over_the_one_session_and_pauses_the_first() {
+        let (tx, mut rx) = broadcast::channel::<String>(512);
+        let mut eng = Engine::new(tx);
+
+        eng.handle_command(1, login_cmd("Only-One"));
+        eng.handle_command(1, attach_cmd("browser-token"));
+        assert_eq!(eng.sessions.len(), 1);
+        assert_eq!(eng.sessions[&1].token, "browser-token");
+
+        // The next tab shares the browser token: the server moves the session
+        // instead of creating a second one.
+        eng.handle_command(2, attach_cmd("browser-token"));
+        assert_eq!(eng.sessions.len(), 1, "one browser keeps one session");
+        assert!(!eng.sessions.contains_key(&1));
+        assert_eq!(eng.sessions[&2].nick, "Only-One");
+        assert!(eng.superseded.contains(&1));
+
+        let mut told_old_tab = false;
+        while let Ok(raw) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&raw).expect("valid json");
+            if v["type"] == "session_takeover" {
+                assert_eq!(v["to"], 1);
+                told_old_tab = true;
+            }
+        }
+        assert!(told_old_tab, "the superseded tab is told to pause");
+
+        // A late command from the old socket must not spawn a ghost session.
+        eng.handle_command(1, login_cmd("Ghost"));
+        assert_eq!(eng.sessions.len(), 1);
+        assert!(!eng.sessions.contains_key(&1));
     }
 
     fn attach_cmd(token: &str) -> ClientCmd {

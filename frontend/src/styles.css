@@ -261,6 +261,21 @@ body {
 .status { font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
 .status.big { font-size: 15px; color: var(--text); font-weight: 700; }
 .err { font-size: 12px; color: var(--red); margin-top: 6px; }
+/* One browser = one session: the superseded tab pauses behind this overlay. */
+.takeover {
+  position: fixed; inset: 0; z-index: 300;
+  display: grid; place-items: center; padding: 24px;
+  background: rgba(5, 8, 12, 0.78); backdrop-filter: blur(3px);
+}
+.takeover-card {
+  display: grid; gap: 12px; justify-items: start;
+  width: min(420px, 100%); padding: 22px 24px;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel); box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+}
+.takeover-card h2 { margin: 0; font-size: 16px; }
+.takeover-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.takeover-card .btn { justify-self: stretch; }
 .btn {
   border: none; border-radius: 8px; padding: 7px 14px;
   font-size: 13px; font-weight: 600; cursor: pointer; color: #fff;

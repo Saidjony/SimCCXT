@@ -9,7 +9,7 @@ import { ChallengeCard } from "../components/ChallengeCard";
 import { OrderPanel } from "../components/OrderPanel";
 import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS, formatMoney } from "../types/protocol";
-import { subscribeSim, sendSim, warmMarketData } from "../websocket/connection";
+import { subscribeSim, sendSim, warmMarketData, getConnection } from "../websocket/connection";
 import { store } from "../state/store";
 
 /** Connection + data-age badge: "connected · data 2s ago" vs "connecting…". */
@@ -128,6 +128,7 @@ export function TradingTerminal(): JSX.Element {
     return () => window.clearInterval(id);
   }, []);
   const error = useSim((s) => s.error);
+  const sessionTakenOver = useSim((s) => s.sessionTakenOver);
   const serverNick = useSim((s) => s.serverNick);
   const symbol = useSim((s) => s.symbol);
   const timeframe = useSim((s) => s.timeframe);
@@ -199,6 +200,28 @@ export function TradingTerminal(): JSX.Element {
 
   return (
     <div className="app">
+      {sessionTakenOver && (
+        <div className="takeover" role="dialog" aria-modal="true">
+          <div className="takeover-card">
+            <h2>Сессия открыта в другой вкладке</h2>
+            <p>
+              Один браузер — одна торговая сессия: так сделки и баланс не
+              дублируются. Эта вкладка поставлена на паузу и не отправляет
+              команды.
+            </p>
+            <button
+              className="btn b-acc"
+              onClick={() => getConnection().resume()}
+            >
+              Продолжить здесь
+            </button>
+            <span className="lbl">
+              Продолжив здесь, вы заберёте сессию: другая вкладка встанет на
+              паузу.
+            </span>
+          </div>
+        </div>
+      )}
       <header className="topbar">
         <span className="logo">simccxt</span>
         <label className="exchange-picker">
@@ -225,8 +248,8 @@ export function TradingTerminal(): JSX.Element {
             <span className="nick-badge">вы: {serverNick}</span>
             {/* Same tab on purpose: the terminal unloads, the server parks the
                 session, and "← к терминалу" re-attaches that exact session.
-                A second tab would share the token while the first socket is
-                still live, so returning stole it and started a fresh one. */}
+                A second tab shares the browser token and takes the one
+                session over (the old tab pauses), so either way works. */}
             <a
               className="btn b-dim"
               href={`?trader=${encodeURIComponent(serverNick)}`}

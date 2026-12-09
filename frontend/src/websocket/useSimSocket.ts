@@ -76,6 +76,11 @@ function route(m: ServerMessage): void {
         initSession();
       }
       break;
+    case "session_takeover":
+      // Another tab attached with the same browser token and the server moved
+      // the session there. Pause this tab; the overlay offers to take it back.
+      if (me !== null && to === me) getConnection().suspend();
+      break;
     case "loading":
       // The old server-side series loader is gone; market data is local now.
       break;

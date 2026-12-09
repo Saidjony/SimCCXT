@@ -606,6 +606,11 @@ export interface SimState {
   lastMsgAt: number;
   /** How many reconnects this page has done (diagnostics). */
   reconnects: number;
+  /**
+   * Another tab took this browser's one session over. The terminal is paused
+   * behind an overlay until the user resumes it here.
+   */
+  sessionTakenOver: boolean;
 }
 
 const initialReplay: ReplayState = {
@@ -689,6 +694,7 @@ let state: SimState = {
   collapsedCriteria: initialUi.collapsedCriteria,
   lastMsgAt: 0,
   reconnects: 0,
+  sessionTakenOver: false,
 };
 
 const listeners = new Set<() => void>();
@@ -819,6 +825,10 @@ export const store = {
   },
   setClientId(id: number): void {
     set({ clientId: id });
+  },
+  setSessionTakenOver(taken: boolean): void {
+    if (state.sessionTakenOver === taken) return;
+    set({ sessionTakenOver: taken });
   },
   /** Full historical dataset: afterwards only deltas arrive. */
   applySnapshot(

@@ -362,6 +362,11 @@ export type ServerMessage =
       end_ms: number;
       request_id?: string;
     }
+  /**
+   * Another tab in the same browser claimed this tab's session and the server
+   * moved it there. This tab pauses until the user explicitly takes it back.
+   */
+  | { type: "session_takeover"; to?: number }
   | { type: "loading"; to?: number; symbol: string; timeframe: string; request_id?: string }
   /**
    * The recorded selection after a `subscribe`. The server holds NO market
@@ -442,6 +447,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   switch (v["type"]) {
     case "welcome":
     case "session_state":
+    case "session_takeover":
     case "loading":
     case "series_ack":
     case "snapshot":

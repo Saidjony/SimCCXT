@@ -1,7 +1,7 @@
 import type { ClientMessage, ExchangeId, ReplayWindow, ServerMessage } from "../types/protocol";
 import { parseServerMessage } from "../types/protocol";
 import { getState, store } from "../state/store";
-import { handleLocalCommand, initializeLocalEngine } from "../replay/localEngine";
+import { handleLocalCommand, initializeLocalEngine, pauseLocalEngine } from "../replay/localEngine";
 import { prefetchSeries } from "../market/provider";
 import { downloadTicker } from "../market/exchanges";
 import { BASE_TIMEFRAME, TIMEFRAMES, type Timeframe } from "../market/timeframes";
@@ -162,25 +162,32 @@ const WATCHDOG_MS = 45000;
 const SNAPSHOT_TIMEOUT_MS = 180000;
 
 /**
- * Stable per-tab session token. A reload keeps it (sessionStorage survives a
- * reload, dies with the tab), so the server can park the session — account,
- * fills, PnL, replay clock — and hand it back instead of starting from zero.
+ * Stable per-browser session token. It lives in `localStorage`, so a reload
+ * keeps it AND every tab of the browser shares it: the server parks the
+ * session on reload and moves it when a second tab opens, instead of listing
+ * the same nick twice. The tab that loses the takeover is paused.
  */
 const TOKEN_KEY = "simccxt.session-token.v1";
 
 export function sessionToken(): string {
   try {
-    const saved = window.sessionStorage.getItem(TOKEN_KEY);
+    const saved = window.localStorage.getItem(TOKEN_KEY);
     if (saved) return saved;
+    // Migrate a token created by an older build (sessionStorage was per-tab).
+    const legacy = window.sessionStorage.getItem(TOKEN_KEY);
+    if (legacy) {
+      window.localStorage.setItem(TOKEN_KEY, legacy);
+      return legacy;
+    }
   } catch {
-    // private mode: fall through to an in-memory token
+    // private mode / storage disabled: fall through to an in-memory token
   }
   const random =
     typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2) + Date.now().toString(36);
   try {
-    window.sessionStorage.setItem(TOKEN_KEY, random);
+    window.localStorage.setItem(TOKEN_KEY, random);
   } catch {
     // ignore
   }
@@ -210,6 +217,8 @@ class Connection {
   private watchdogTimer = 0;
   private lastMsg = 0;
   private snapshotDeadline = 0;
+  /** Another tab owns the browser session; stay silent until resumed. */
+  private superseded = false;
 
   expectSnapshot(): void {
     this.snapshotDeadline = Date.now() + SNAPSHOT_TIMEOUT_MS;
@@ -217,6 +226,7 @@ class Connection {
 
   attach(route: Route): void {
     this.route = route;
+    if (this.superseded) return;
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
       this.connect();
     } else if (this.ws.readyState === WebSocket.OPEN) {
@@ -226,6 +236,38 @@ class Connection {
       this.send({ type: "attach", token: sessionToken() });
     }
     this.startWatchdog();
+  }
+
+  /**
+   * Another tab took the one browser session over. Close the socket without
+   * reconnecting and pause the replay, so this tab cannot keep trading (or
+   * mirror fills) in the background. `resume()` takes the session back.
+   */
+  suspend(): void {
+    if (this.superseded) return;
+    this.superseded = true;
+    window.clearTimeout(this.retryTimer);
+    window.clearInterval(this.watchdogTimer);
+    const ws = this.ws;
+    this.ws = null;
+    try {
+      ws?.close();
+    } catch {
+      /* already closing */
+    }
+    pauseLocalEngine();
+    store.setStatus("closed");
+    store.setSessionTakenOver(true);
+  }
+
+  /** Take the browser session back after another tab superseded this one. */
+  resume(): void {
+    if (!this.superseded) return;
+    this.superseded = false;
+    store.setSessionTakenOver(false);
+    this.lastMsg = 0;
+    this.startWatchdog();
+    if (this.route) this.connect();
   }
 
   detach(): void {
@@ -239,12 +281,14 @@ class Connection {
   }
 
   sendToServer(msg: ClientMessage): void {
+    if (this.superseded) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     }
   }
 
   private connect(): void {
+    if (this.superseded) return;
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl());

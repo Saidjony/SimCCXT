@@ -133,7 +133,9 @@ export function requestLocalSync(replaceFills = false): void {
  * Re-mirror the trade history this browser persisted into a fresh server
  * session.
  *
- * Closing the tab drops the `sessionStorage` token, so the server starts with
+ * Closing the tab parks the session under the browser token (`localStorage`
+ * survives the tab and is shared by every tab), so reopening the site within
+ * the parked TTL resumes it. A server restart (or an expired park) starts with
  * an empty `local_fills` while the Trades table is rebuilt from localStorage.
  * The WASM engine replays the market but never re-creates old executions, so
  * without this the diary of a reopened site stays empty. Fills are restored
@@ -556,6 +558,15 @@ function setLocalSnapshot(snapshot: LocalSnapshot): void {
 
 export function isLocalEngineActive(): boolean {
   return worker !== null && ready;
+}
+
+/**
+ * Pause the tab's replay engine. A tab that lost its session to another tab
+ * must stop producing bars and fills: a phantom replay would otherwise keep
+ * generating trades that never reach the one live session.
+ */
+export function pauseLocalEngine(): void {
+  if (ready) worker?.postMessage({ type: "command", command: { type: "pause" } });
 }
 
 export function isLocalEngineInitializing(): boolean {
