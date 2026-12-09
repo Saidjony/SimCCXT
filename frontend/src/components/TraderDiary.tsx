@@ -23,6 +23,7 @@ import { apiUrl } from "../websocket/connection";
 import {
   chartWindows,
   defaultDiarySymbol,
+  diaryChartTimeframe,
   diaryMarkers,
   diarySymbols,
   drawingSymbols,
@@ -51,7 +52,7 @@ import { buildReview } from "../trade/review";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
 import { resolveExchange } from "../market/exchanges";
-import { TIMEFRAME_MS, timeframeOr } from "../market/timeframes";
+import { TIMEFRAME_MS } from "../market/timeframes";
 import type { ExitKind, ReviewRow } from "../trade/review";
 
 /** How a trade ended, in the trader's terms. */
@@ -342,7 +343,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         return [{ start_ms: start, end_ms: end }];
       }
     }
-    const timeframe = timeframeOr(diary.timeframe, "5m");
+    const timeframe = diaryChartTimeframe(diary.timeframe, overview);
     const tfMs = TIMEFRAME_MS[timeframe] ?? 300_000;
     // ~12 bars of context on each side, at least an hour, at most a week.
     const pad = Math.min(Math.max(3_600_000, tfMs * 12), 7 * 86_400_000);
@@ -367,9 +368,11 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     setCandles([]);
     setChartLoading(true);
     // Candles for the diary chart come from THIS browser, not from our server:
-    // 5m from the venue, aggregated locally to the diary's timeframe. The
-    // server only told us which symbol/timeframe/range the trader replayed.
-    const timeframe = timeframeOr(diary.timeframe, "5m");
+    // 5m from the venue. A single trade is best read on 5m (the diary's entry
+    // and exit bars), while the whole-session overview may stay at the
+    // session's own timeframe. The server only told us which
+    // symbol/timeframe/range the trader replayed.
+    const timeframe = diaryChartTimeframe(diary.timeframe, overview);
     const venue = (diary.exchange ?? "binance") as ExchangeId;
     const sessionVenue = EXCHANGE_IDS.includes(venue) ? venue : "binance";
     // Prefer the venue already learned for this symbol (it may not be the
@@ -427,7 +430,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [diary, activeSymbol, windows]);
+  }, [diary, activeSymbol, windows, overview]);
 
   if (loading) {
     return (

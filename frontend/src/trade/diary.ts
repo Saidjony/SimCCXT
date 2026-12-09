@@ -12,12 +12,23 @@ import type {
 } from "../types/protocol";
 import type { Drawing } from "../state/store";
 import type { ExecutionData } from "../chart/primitives/engine";
+import { timeframeOr, type Timeframe } from "../market/timeframes.ts";
 
 /** Nick from `?trader=...`, percent-decoded; null/empty → null (no diary). */
 export function traderFromSearch(search: string): string | null {
   const raw = new URLSearchParams(search).get("trader");
   const nick = (raw ?? "").trim();
   return nick === "" ? null : nick;
+}
+
+/**
+ * Granularity of the diary chart. A trade is reviewed bar by bar, so the
+ * per-trade view always uses the venue's native 5m series — even when the
+ * session replayed 1h. The whole-session overview keeps the session timeframe:
+ * a month of 5m bars would be unreadably dense and needlessly heavy.
+ */
+export function diaryChartTimeframe(session: unknown, overview: boolean): Timeframe {
+  return overview ? timeframeOr(session, "5m") : "5m";
 }
 
 /** A chart marker for one trade event, in the shape the page maps 1:1. */

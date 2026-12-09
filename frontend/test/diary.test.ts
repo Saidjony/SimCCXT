@@ -6,6 +6,7 @@ import {
   chartRange,
   chartWindows,
   defaultDiarySymbol,
+  diaryChartTimeframe,
   diaryMarkers,
   diarySymbols,
   drawingSymbols,
@@ -257,6 +258,20 @@ describe("markersOutsideCandles", () => {
       ),
       null,
     );
+  });
+});
+
+describe("diaryChartTimeframe", () => {
+  it("shows trades on 5m even when the session replayed a higher timeframe", () => {
+    assert.equal(diaryChartTimeframe("1h", false), "5m");
+    assert.equal(diaryChartTimeframe("1d", false), "5m");
+    assert.equal(diaryChartTimeframe(undefined, false), "5m");
+  });
+
+  it("keeps the session timeframe for the whole-session overview", () => {
+    assert.equal(diaryChartTimeframe("1h", true), "1h");
+    assert.equal(diaryChartTimeframe("1d", true), "1d");
+    assert.equal(diaryChartTimeframe("bogus", true), "5m");
   });
 });
 
