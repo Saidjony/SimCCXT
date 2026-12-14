@@ -702,9 +702,8 @@ fn process_fresh_fills(engine: &mut Engine) -> Result<(), String> {
     }
     let mut fresh: Vec<Value> = engine
         .exchange
-        .fetch_fills(None, None)
+        .fetch_fills_from(engine.fills_seen, None)
         .into_iter()
-        .take(fill_count - engine.fills_seen)
         .collect();
     fresh.reverse();
     for fill in fresh {
@@ -906,12 +905,12 @@ fn snapshot(include_candles: bool, include_all_fills: bool) -> Result<Value, Str
         let fills = if all_fills {
             engine.exchange.fetch_fills(None, None)
         } else {
+            // Only the fills added since the previous snapshot. The full
+            // `fetch_fills` used to materialize the whole ledger on every tick
+            // (and the browser then discarded all but the tail).
             engine
                 .exchange
-                .fetch_fills(None, None)
-                .into_iter()
-                .take(fill_count.saturating_sub(engine.fills_reported))
-                .collect()
+                .fetch_fills_from(engine.fills_reported, None)
         };
         engine.fills_reported = fill_count;
         let all_metadata = include_candles || include_all_fills;
@@ -1288,6 +1287,64 @@ mod tests {
             (realized + 10.0).abs() < 1e-9,
             "a 1.0 position stopped 10 points lower must lose exactly 10, got {realized}"
         );
+    }
+
+    /// A tick only ships the fills it added; the full ledger is for the first
+    /// sync (reload/reconnect) and must not be rebuilt on every snapshot.
+    #[test]
+    fn snapshots_only_resend_new_fills() {
+        let init = json!({
+            "type": "init",
+            "symbol": "BTC/USDT",
+            "timeframe": "5m",
+            "start_ms": 0,
+            "step_ms": 300_000,
+            "market_kind": "linear",
+            "candles": [
+                [300_000, 100.0, 100.0, 100.0, 100.0, 10.0],
+                [600_000, 100.0, 100.0, 100.0, 100.0, 10.0]
+            ]
+        });
+        process_message(&serde_json::to_vec(&init).unwrap());
+        process_message(br#"{"type":"step","steps":1}"#);
+
+        let buy = json!({
+            "type": "place_order",
+            "symbol": "BTC/USDT",
+            "side": "buy",
+            "order_type": "market",
+            "quantity": 1.0,
+            "price": 100.0
+        });
+        let first: Value =
+            serde_json::from_slice(&process_message(&serde_json::to_vec(&buy).unwrap())).unwrap();
+        assert_eq!(first["snapshot"]["fills"].as_array().unwrap().len(), 1);
+
+        // Nothing new happened: the delta is empty (no ledger walk/rebuild).
+        let quiet: Value =
+            serde_json::from_slice(&process_message(br#"{"type":"snapshot"}"#)).unwrap();
+        assert!(
+            quiet["snapshot"]["fills"].as_array().unwrap().is_empty(),
+            "an unchanged ledger must not be resent: {quiet}"
+        );
+
+        // The next fill is the only one the next snapshot carries.
+        let second: Value =
+            serde_json::from_slice(&process_message(&serde_json::to_vec(&buy).unwrap())).unwrap();
+        let fills = second["snapshot"]["fills"].as_array().unwrap();
+        assert_eq!(fills.len(), 1, "only the new fill: {second}");
+        assert_eq!(fills[0]["side"], "buy");
+        assert_eq!(
+            second["snapshot"]["account"]["positions"][0]["qty"].as_f64(),
+            Some(2.0)
+        );
+
+        // A reconnecting client can still request the whole ledger.
+        let full: Value = serde_json::from_slice(&process_message(
+            br#"{"type":"snapshot","include_fills":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(full["snapshot"]["fills"].as_array().unwrap().len(), 2);
     }
 
     /// The chart's trash must clear the WASM ledger too: otherwise a later

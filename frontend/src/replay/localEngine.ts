@@ -679,7 +679,7 @@ export async function initializeLocalEngine(
   worker = nextWorker;
 
   try {
-    const { base, rows, revealResetMs, startMs } = await loadSeries(symbol, exchange, timeframe);
+    const { base, revealResetMs, startMs } = await loadSeries(symbol, exchange, timeframe);
     if (requestGeneration !== generation) return;
     // Register before the worker answers: its first snapshot is a full reset
     // that rebuilds the chart from exactly these bars.
@@ -713,7 +713,10 @@ export async function initializeLocalEngine(
           reveal_reset_ms: revealResetMs,
           range_end_ms: range.end_ms,
           preserve_clock: preserveClock,
-          candles: rows,
+          // The engine aggregates the display timeframe from `base_candles`
+          // itself, so sending `rows` too doubled the init/switch payload
+          // (~2.4 MB of JSON for a 5m series) for no benefit.
+          candles: [],
           base_candles: base,
           base_step_ms: TIMEFRAME_MS[BASE_TIMEFRAME],
         },
@@ -731,7 +734,9 @@ export async function initializeLocalEngine(
         engine_id: engineId,
         reveal_reset_ms: revealResetMs,
         range_end_ms: state.replayWindow.end_ms,
-        candles: rows,
+        // See `switch_series`: the engine builds the display rows from
+        // `base_candles`, so the aggregated copy is not sent over the wire.
+        candles: [],
         base_candles: base,
         base_step_ms: TIMEFRAME_MS[BASE_TIMEFRAME],
       });
