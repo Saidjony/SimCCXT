@@ -260,6 +260,29 @@ describe("provider: disjoint windows (one per trade)", () => {
   });
 });
 
+describe("provider: mergeRows", () => {
+  const row = (ts: number, close: number): [number, number, number, number, number, number] =>
+    [ts, close, close, close, close, 1];
+
+  it("merges two sorted series linearly and keeps the newer duplicate", () => {
+    const a = [row(0, 10), row(5, 11), row(10, 12)];
+    const b = [row(5, 99), row(15, 13)];
+    assert.deepEqual(provider.mergeRows(a, b), [
+      row(0, 10),
+      row(5, 99),
+      row(10, 12),
+      row(15, 13),
+    ]);
+  });
+
+  it("handles either side empty and a full overlap", () => {
+    const a = [row(0, 10), row(5, 11)];
+    assert.deepEqual(provider.mergeRows(a, []), a);
+    assert.deepEqual(provider.mergeRows([], a), a);
+    assert.deepEqual(provider.mergeRows(a, [row(5, 20)]), [row(0, 10), row(5, 20)]);
+  });
+});
+
 describe("provider: eviction", () => {
   it("removing a coin deletes only its cache and leaves the others intact", async () => {
     await provider.loadBaseBars("binance", "BTC/USDT", WINDOW.start, WINDOW.end);

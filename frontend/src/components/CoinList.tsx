@@ -105,12 +105,16 @@ export function CoinList(): JSX.Element {
   const [formErr, setFormErr] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
   const [catalog, setCatalog] = useState<CatalogEntry[]>(() => readCatalogCache() ?? []);
+  const [catalogRequested, setCatalogRequested] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
 
   // The catalog is a nicety: an empty/failed load must never block the box,
-  // which still resolves a symbol by probing the venues directly.
+  // which still resolves a symbol by probing the venues directly. A cached
+  // list is shown immediately; the network refresh starts on first focus so a
+  // terminal that is only watched never downloads four all-tickers lists.
   useEffect(() => {
+    if (!catalogRequested) return;
     let alive = true;
     void loadCatalog()
       .then((entries) => {
@@ -120,7 +124,11 @@ export function CoinList(): JSX.Element {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [catalogRequested]);
+
+  const requestCatalog = (): void => {
+    setCatalogRequested(true);
+  };
 
   const suggestions = useMemo(
     () => (suggestOpen ? searchCatalog(catalog, input, 8) : []),
@@ -288,12 +296,16 @@ export function CoinList(): JSX.Element {
             placeholder="DOGE или DOGE/USDT"
             aria-label="добавить монету"
             onChange={(e) => {
+              requestCatalog();
               setInput(e.target.value);
               setFormErr(null);
               setSuggestOpen(true);
               setActiveSuggestion(0);
             }}
-            onFocus={() => setSuggestOpen(true)}
+            onFocus={() => {
+              requestCatalog();
+              setSuggestOpen(true);
+            }}
             onBlur={() => setSuggestOpen(false)}
             onKeyDown={(e) => {
               if (e.key === "ArrowDown" && suggestions.length > 0) {

@@ -63,6 +63,11 @@ function uniqueTargets(targets: readonly MarketTarget[]): MarketTarget[] {
 export function warmMarketData(targets: readonly MarketTarget[]): void {
   const unique = uniqueTargets(targets);
   if (unique.length === 0) return;
+  // The coin on screen is the one the user may click next (or reload into):
+  // warm it first so the rest of the list cannot delay its cache read.
+  const active = getState().symbol;
+  const at = unique.findIndex((target) => target.symbol === active);
+  if (at > 0) unique.unshift(...unique.splice(at, 1));
   if (warming) {
     warmAgain = true; // a coin was added while the loop ran
     return;

@@ -139,12 +139,38 @@ function windowOf(rows: readonly CandleRow[], startMs: number, endMs: number): C
   return rows.filter((row) => row[0] >= startMs && row[0] < endMs);
 }
 
-/** Union of two bar arrays, newer row winning on the same timestamp. */
-function mergeRows(a: readonly CandleRow[], b: readonly CandleRow[]): CandleRow[] {
-  const byTime = new Map<number, CandleRow>();
-  for (const row of a) byTime.set(row[0], row);
-  for (const row of b) byTime.set(row[0], row);
-  return [...byTime.values()].sort((x, y) => x[0] - y[0]);
+/**
+ * Union of two time-sorted bar arrays, the newer row winning on a duplicate
+ * timestamp.
+ *
+ * Both inputs are sorted by construction (every download and cache read ends
+ * with a sort), so this is a linear two-pointer merge. The old Map+sort
+ * rebuilt and re-sorted the whole history on every cache read — half a million
+ * comparisons per reopen on a two-year 5m series.
+ */
+export function mergeRows(a: readonly CandleRow[], b: readonly CandleRow[]): CandleRow[] {
+  const out: CandleRow[] = [];
+  out.length = a.length + b.length;
+  let i = 0;
+  let j = 0;
+  let at = 0;
+  while (i < a.length && j < b.length) {
+    const left = a[i][0];
+    const right = b[j][0];
+    if (left < right) {
+      out[at++] = a[i++];
+    } else if (right < left) {
+      out[at++] = b[j++];
+    } else {
+      // Same bar: the later source is authoritative (a refresh/append).
+      out[at++] = b[j++];
+      i += 1;
+    }
+  }
+  while (i < a.length) out[at++] = a[i++];
+  while (j < b.length) out[at++] = b[j++];
+  out.length = at;
+  return out;
 }
 
 /** Extra bars a default ("ends NOW") window gets on each side. */
