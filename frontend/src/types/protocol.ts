@@ -193,6 +193,39 @@ export interface DiaryData {
   criteria?: Record<string, string[]>;
 }
 
+/**
+ * A note or a price level left on one completed diary trade.
+ *
+ * Annotations belong to the diary OWNER (`nick`), not to the viewer who wrote
+ * them: everyone opening the same diary sees the same set. `author` is only a
+ * label; the API is passwordless. The `trade_key` is the frontend's stable
+ * `tradeRef()` (`symbol|engine-id-entry-exit`).
+ */
+export interface DiaryAnnotation {
+  id: string;
+  kind: "note" | "level";
+  trade_key: string;
+  /** `kind === "note"`: the text itself (server caps it at 500 chars). */
+  text?: string;
+  /** `kind === "level"`: the price and an optional short label. */
+  price?: number;
+  label?: string;
+  author: string;
+  created_ms: number;
+  /**
+   * Client-only optimistic flag: the annotation is shown immediately and will
+   * be pushed to the server when it is reachable. Never sent by the server.
+   */
+  pending?: boolean;
+}
+
+/** Reply of `GET|POST /api/diary/:nick/annotations`. */
+export interface DiaryAnnotationsData {
+  type: "diary_annotations";
+  nick: string;
+  items: DiaryAnnotation[];
+}
+
 /** One row of `GET /api/traders`. */
 export interface TraderRow {
   nick: string;

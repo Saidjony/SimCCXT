@@ -51,6 +51,7 @@ use tokio::sync::{broadcast, oneshot};
 //
 
 mod diary;
+mod diary_notes;
 #[cfg(test)]
 mod diary_scenarios;
 // Frontend -> Rust ("type" tagged):
@@ -2899,6 +2900,11 @@ async fn main() {
     // The built terminal is served from the SAME port as the WebSocket, so
     // `--port 19010` is the only address a user has to open.
     let web_dir = find_web_dir(args.web_dir.clone());
+    // Shared notes/levels on diary trades. One journal for the whole server;
+    // the mutex covers both the in-memory list and its atomic file rewrite.
+    let diary_notes = Arc::new(Mutex::new(diary_notes::DiaryNotes::load(
+        diary_notes::default_path(),
+    )));
     let (jobs_tx, jobs_rx) = mpsc::channel::<EngineJob>();
     let (out_tx, _) = broadcast::channel::<String>(1024);
     let out_for_engine = out_tx.clone();
@@ -2937,6 +2943,7 @@ async fn main() {
         Ok(http_listener) => {
             log!("[http] simccxt diary API alias on http://{alias_host}:{http_port}/");
             let jobs_tx_http = jobs_tx.clone();
+            let notes_http = diary_notes.clone();
 
             // HTTP: GET /api/traders, GET /api/trader/:nick, plus the market
             // fallback the browser uses when it cannot reach a venue itself.
@@ -2950,8 +2957,9 @@ async fn main() {
                         }
                     };
                     let tx = jobs_tx_http.clone();
+                    let notes = notes_http.clone();
                     tokio::spawn(async move {
-                        handle_http_request(stream, tx, None).await;
+                        handle_http_request(stream, tx, None, notes).await;
                     });
                 }
             });
@@ -2972,6 +2980,7 @@ async fn main() {
         let jobs = jobs_tx.clone();
         let out = out_tx.clone();
         let web = web_dir.clone();
+        let notes = diary_notes.clone();
         // One port, two protocols: a WebSocket handshake starts with the same
         // "GET / HTTP/1.1" as a page request, so the first bytes are PEEKED
         // (not consumed) and the socket is routed by the Upgrade header.
@@ -2979,7 +2988,7 @@ async fn main() {
             if is_websocket_request(&stream).await {
                 handle_conn(stream, addr, id, jobs, out).await;
             } else {
-                handle_http_request(stream, jobs, web).await;
+                handle_http_request(stream, jobs, web, notes).await;
             }
         });
     }
@@ -3003,6 +3012,11 @@ enum HttpRoute {
     Options,
     Traders,
     Trader(String),
+    /// `GET /api/diary/:nick/annotations` — shared notes and levels on one
+    /// trader's closed trades.
+    DiaryAnnotations(String),
+    /// `POST /api/diary/:nick/annotations` — add a note / level or delete one.
+    DiaryAnnotationsPost(String),
     /// `/api/market/klines?...` — the raw query string of a venue request the
     /// browser could not make itself (see `KlineQuery`).
     Klines(String),
@@ -3020,13 +3034,27 @@ fn route_request(method: &str, target: &str) -> HttpRoute {
     if method == "OPTIONS" {
         return HttpRoute::Options;
     }
-    if method != "GET" && method != "HEAD" {
-        return HttpRoute::MethodNotAllowed;
-    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
         None => (target, ""),
     };
+    if let Some(raw) = path
+        .strip_prefix("/api/diary/")
+        .and_then(|rest| rest.strip_suffix("/annotations"))
+    {
+        let nick = percent_decode(raw);
+        if nick.trim().is_empty() {
+            return HttpRoute::NotFound;
+        }
+        return match method {
+            "GET" | "HEAD" => HttpRoute::DiaryAnnotations(nick),
+            "POST" => HttpRoute::DiaryAnnotationsPost(nick),
+            _ => HttpRoute::MethodNotAllowed,
+        };
+    }
+    if method != "GET" && method != "HEAD" {
+        return HttpRoute::MethodNotAllowed;
+    }
     if path == "/api/traders" {
         return HttpRoute::Traders;
     }
@@ -3301,7 +3329,7 @@ fn http_response(status: u16, reason: &str, body: &str) -> String {
          Content-Type: application/json; charset=utf-8\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
          Connection: close\r\n\
          \r\n\
@@ -3775,35 +3803,62 @@ fn request_host(head: &str) -> Option<String> {
     safe.then(|| value.to_string())
 }
 
-/// Read the request head (up to the blank line) with a size cap.
-async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+/// Largest JSON body accepted by the HTTP API (annotations are the only POST).
+const MAX_HTTP_BODY: usize = 64 * 1024;
+
+/// Read the request head and its declared body.
+///
+/// Returns `(head, body, truncated)`. `truncated` means `Content-Length`
+/// exceeded [`MAX_HTTP_BODY`]: the body is not read, the caller answers 413.
+/// The previous helper stopped at the blank line but left body bytes in the
+/// socket, which made the first POST body arrive truncated.
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<(String, Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 512];
-    loop {
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(at + 4);
+        }
+        if buf.len() >= 8192 {
+            break None;
+        }
+    }?;
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let requested = request_header(&head, "content-length")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if requested > MAX_HTTP_BODY {
+        return Some((head, Vec::new(), true));
+    }
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < requested {
         let n = stream.read(&mut chunk).await.ok()?;
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8192 {
-            break;
-        }
+        body.extend_from_slice(&chunk[..n]);
     }
-    if buf.is_empty() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    body.truncate(requested);
+    Some((head, body, false))
 }
 
 async fn handle_http_request(
     mut stream: tokio::net::TcpStream,
     jobs_tx: std::sync::mpsc::Sender<EngineJob>,
     web: Option<PathBuf>,
+    diary_notes: Arc<Mutex<diary_notes::DiaryNotes>>,
 ) {
     use tokio::io::AsyncWriteExt;
 
-    let head = match read_request_head(&mut stream).await {
+    let (head, body, body_truncated) = match read_http_request(&mut stream).await {
         Some(h) => h,
         None => return,
     };
@@ -3884,6 +3939,80 @@ async fn handle_http_request(
                 Err(()) => {
                     http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}")
                         .into_bytes()
+                }
+            }
+        }
+        HttpRoute::DiaryAnnotations(nick) => {
+            let items = diary_notes
+                .lock()
+                .map(|store| store.list(&nick))
+                .unwrap_or_default();
+            let payload = json!({
+                "type": "diary_annotations",
+                "nick": nick,
+                "items": items,
+            });
+            http_response(
+                200,
+                "OK",
+                &serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+            )
+            .into_bytes()
+        }
+        HttpRoute::DiaryAnnotationsPost(nick) => {
+            if body_truncated {
+                http_response(
+                    413,
+                    "Payload Too Large",
+                    "{\"error\":\"слишком большой запрос\"}",
+                )
+                .into_bytes()
+            } else {
+                match serde_json::from_slice::<Value>(&body) {
+                    Ok(value) => {
+                        let outcome = match diary_notes.lock() {
+                            Ok(mut store) => store.apply(&nick, &value),
+                            Err(_) => Err(diary_notes::NotesError::Storage(
+                                "журнал недоступен".into(),
+                            )),
+                        };
+                        match outcome {
+                            Ok(items) => {
+                                let payload = json!({
+                                    "type": "diary_annotations",
+                                    "nick": nick,
+                                    "items": items,
+                                });
+                                http_response(
+                                    200,
+                                    "OK",
+                                    &serde_json::to_string(&payload)
+                                        .unwrap_or_else(|_| "{}".into()),
+                                )
+                                .into_bytes()
+                            }
+                            Err(error) => {
+                                let status = error.status();
+                                let reason = if status == 500 {
+                                    "Internal Server Error"
+                                } else {
+                                    "Bad Request"
+                                };
+                                http_response(
+                                    status,
+                                    reason,
+                                    &json!({"error": error.message()}).to_string(),
+                                )
+                                .into_bytes()
+                            }
+                        }
+                    }
+                    Err(_) => http_response(
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"некорректный JSON\"}",
+                    )
+                    .into_bytes(),
                 }
             }
         }
@@ -5543,6 +5672,26 @@ mod tests {
     }
 
     #[test]
+    fn route_reads_and_writes_trader_diary_annotations() {
+        assert_eq!(
+            route_request("GET", "/api/diary/%D0%91%D1%8B%D0%BA/annotations"),
+            HttpRoute::DiaryAnnotations("Бык".into())
+        );
+        assert_eq!(
+            route_request("POST", "/api/diary/%D0%91%D1%8B%D0%BA/annotations?x=1"),
+            HttpRoute::DiaryAnnotationsPost("Бык".into())
+        );
+        assert_eq!(
+            route_request("DELETE", "/api/diary/abc/annotations"),
+            HttpRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            route_request("GET", "/api/diary//annotations"),
+            HttpRoute::NotFound
+        );
+    }
+
+    #[test]
     fn percent_decode_handles_utf8_and_invalid_sequences() {
         // Cyrillic byte-by-byte percent-encoding stays valid UTF-8.
         assert_eq!(percent_decode("%D0%91%D1%8B%D0%BA-1"), "Бык-1");
@@ -5570,6 +5719,7 @@ mod tests {
         assert!(resp.contains("Content-Type: application/json; charset=utf-8\r\n"));
         assert!(resp.contains("Content-Length: 7\r\n"), "body bytes = 7");
         assert!(resp.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(resp.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
         // Headers strictly before body: split on the blank line.
         let (head, body) = resp.split_once("\r\n\r\n").expect("head/body separator");
         assert!(

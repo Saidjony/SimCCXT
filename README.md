@@ -41,10 +41,13 @@ ticket with a mandatory stop, a shared challenge board and a post-trade diary.
 - **Account** — the topbar keeps the total balance for the whole track record,
   and one tab trades at a time: a second tab takes the session over while the
   first pauses behind an overlay.
-- **Diary** — read-only review of every round trip on a 5-minute chart:
+- **Diary** — review of every round trip on a 5-minute chart:
   entry/exit markers, R, maximum favourable/adverse excursion (capped at the
   protective level that actually closed the trade), size, duration and exit
-  verdict.
+  verdict. Any visitor who can open a diary can attach text notes and price
+  levels to a selected trade; they are shared through the diary API
+  (`/api/diary/:nick/annotations`) and cached locally for offline viewing of
+  your own diary.
 
 ![trader diary](docs/screenshots/diary.png)
 

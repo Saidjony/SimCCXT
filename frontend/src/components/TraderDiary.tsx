@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { MouseEvent } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import {
   BarSeries,
   ColorType,
@@ -16,7 +16,13 @@ import type {
   Time,
   UTCTimestamp,
 } from "lightweight-charts";
-import type { CandleRow, DiaryData, DiaryPosition, DiaryTrade } from "../types/protocol";
+import type {
+  CandleRow,
+  DiaryAnnotation,
+  DiaryData,
+  DiaryPosition,
+  DiaryTrade,
+} from "../types/protocol";
 import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS } from "../types/protocol";
 import { apiUrl, setMarketWarmPaused } from "../websocket/connection";
@@ -48,7 +54,19 @@ import { isInAppDiary } from "../app/route";
 import { drawingPadding, priceAxisFormat } from "../chart/overlays";
 import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
 import { DrawingEngine } from "../chart/primitives/engine";
-import type { Drawing } from "../state/store";
+import { getState, type Drawing } from "../state/store";
+import {
+  ANNOTATION_MAX_LABEL,
+  ANNOTATION_MAX_TEXT,
+  annotationDrawings,
+  annotationsForTrade,
+  browserStorage,
+  groupAnnotations,
+  loadCachedAnnotations,
+  mergeAnnotations,
+  parseAnnotationsResponse,
+  saveCachedAnnotations,
+} from "../trade/diaryNotes";
 import { buildReview } from "../trade/review";
 import { buildLocalDiary } from "../trade/localDiary";
 import { pauseLocalEngine } from "../replay/localEngine";
@@ -141,6 +159,144 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   /** Candles are being (re)loaded: the chart should say so, not "no bars". */
   const [chartLoading, setChartLoading] = useState(false);
 
+  // Shared notes/levels on completed trades. Shown immediately from the local
+  // cache, then reconciled with the server copy (which every visitor shares).
+  const storage = useMemo(browserStorage, []);
+  const [annotations, setAnnotations] = useState<DiaryAnnotation[]>(() =>
+    loadCachedAnnotations(storage, nick),
+  );
+  const annotationsRef = useRef<DiaryAnnotation[]>(annotations);
+  const nickRef = useRef(nick);
+  nickRef.current = nick;
+  const tempSeqRef = useRef(0);
+  const [annotOpen, setAnnotOpen] = useState(false);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [levelPriceDraft, setLevelPriceDraft] = useState("");
+  const [levelLabelDraft, setLevelLabelDraft] = useState("");
+  const [annotBusy, setAnnotBusy] = useState(false);
+  const [annotError, setAnnotError] = useState("");
+
+  const commitAnnotations = (next: DiaryAnnotation[]): void => {
+    annotationsRef.current = next;
+    saveCachedAnnotations(storage, nickRef.current, next);
+    setAnnotations(next);
+  };
+
+  const nextTempId = (): string => {
+    tempSeqRef.current += 1;
+    return `pending-${Date.now()}-${tempSeqRef.current}`;
+  };
+
+  const currentAuthor = (): string => {
+    const state = getState();
+    const name = state.nick.trim() || state.serverNick.trim();
+    return name || "гость";
+  };
+
+  const postAnnotation = async (
+    body: Record<string, unknown>,
+  ): Promise<
+    | { ok: true; items: DiaryAnnotation[] }
+    | { ok: false; error: string; status: number }
+  > => {
+    try {
+      const res = await fetch(
+        `${apiUrl()}/api/diary/${encodeURIComponent(nickRef.current)}/annotations`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        const parsed: unknown = await res.json().catch(() => null);
+        if (
+          parsed !== null &&
+          typeof parsed === "object" &&
+          typeof (parsed as { error?: unknown }).error === "string"
+        ) {
+          detail = (parsed as { error: string }).error;
+        }
+        return { ok: false, error: detail, status: res.status };
+      }
+      const payload: unknown = await res.json().catch(() => null);
+      return { ok: true, items: parseAnnotationsResponse(payload) };
+    } catch (e: unknown) {
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : "нет связи с сервером",
+        status: 0,
+      };
+    }
+  };
+
+  // Load the shared annotations of this diary. Opening the diary never waits
+  // for this request: the local cache is already on screen; if the server is
+  // unreachable (offline own diary) the cached notes stay usable.
+  useEffect(() => {
+    let alive = true;
+    const cached = loadCachedAnnotations(storage, nick);
+    annotationsRef.current = cached;
+    setAnnotations(cached);
+    setAnnotOpen(false);
+    setAnnotError("");
+    const url = `${apiUrl()}/api/diary/${encodeURIComponent(nick)}/annotations`;
+    const sync = async (): Promise<void> => {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!alive || !res.ok) return;
+        const serverItems = parseAnnotationsResponse(await res.json());
+        if (!alive) return;
+        const pendingNow = annotationsRef.current.filter((item) => item.pending);
+        commitAnnotations(mergeAnnotations(serverItems, pendingNow));
+        // Retry additions made while offline, oldest first. A rejected item
+        // stays visible with its local marker instead of silently vanishing.
+        for (const item of pendingNow) {
+          if (!alive) return;
+          if (item.kind === "note") {
+            const result = await postAnnotation({
+              action: "add_note",
+              trade_key: item.trade_key,
+              text: item.text,
+              author: item.author,
+            });
+            if (!alive) return;
+            if (result.ok) {
+              const rest = annotationsRef.current.filter(
+                (entry) => entry.pending && entry.id !== item.id,
+              );
+              commitAnnotations(mergeAnnotations(result.items, rest));
+            }
+          } else {
+            const result = await postAnnotation({
+              action: "add_level",
+              trade_key: item.trade_key,
+              price: item.price,
+              label: item.label ?? "",
+              author: item.author,
+            });
+            if (!alive) return;
+            if (result.ok) {
+              const rest = annotationsRef.current.filter(
+                (entry) => entry.pending && entry.id !== item.id,
+              );
+              commitAnnotations(mergeAnnotations(result.items, rest));
+            }
+          }
+        }
+      } catch {
+        // Offline: keep the local cache. Own diary stays fully usable.
+      }
+    };
+    void sync();
+    return () => {
+      alive = false;
+    };
+    // `commitAnnotations` and `postAnnotation` only touch refs/state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nick, storage]);
+
   // The replay worker survives in-place navigation. Stop it while the review
   // page is open: a running clock would keep producing fills behind a ledger
   // snapshot that no longer matches them. Opening the diary is a review, and
@@ -198,6 +354,28 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     [selectedRef, visibleTrades],
   );
 
+  const annotationsByTrade = useMemo(() => groupAnnotations(annotations), [annotations]);
+  const selectedAnnotations = useMemo(
+    () => (selectedTrade ? annotationsForTrade(annotations, selectedTrade) : []),
+    [annotations, selectedTrade],
+  );
+  const annotationLevels = useMemo(
+    () => (selectedTrade ? annotationDrawings(annotations, selectedTrade) : []),
+    [annotations, selectedTrade],
+  );
+  // Selected trade's notes/levels join the trader's published levels on the
+  // same chart. They are primitives, not new panels, so the layout is intact.
+  const shownDrawings = useMemo(
+    () => (overview ? drawings : [...drawings, ...annotationLevels]),
+    [overview, drawings, annotationLevels],
+  );
+  // The annotation card belongs to one selected trade: moving the selection
+  // (or the coin) closes it instead of silently retargeting the form.
+  useEffect(() => {
+    setAnnotOpen(false);
+    setAnnotError("");
+  }, [selectedRef, activeSymbol]);
+
   /** Levels close enough to the clicked trade to explain it. */
   const nearbyLevels = useMemo(() => {
     if (!selectedTrade) return [];
@@ -205,8 +383,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     const hi = Math.max(selectedTrade.entry_price, selectedTrade.exit_price);
     // At least 0.5% of the price so a tiny trade still shows its level.
     const tolerance = Math.max(hi - lo, Math.abs(selectedTrade.entry_price) * 0.005, 1e-12);
-    return levelsNear(drawings, lo, hi, tolerance);
-  }, [selectedTrade, drawings]);
+    return levelsNear(shownDrawings, lo, hi, tolerance);
+  }, [selectedTrade, shownDrawings]);
 
   const axisPrices = useMemo(() => {
     if (overview) {
@@ -435,6 +613,118 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     };
   }, [diary, activeSymbol, windows, overview]);
 
+  const addNote = async (): Promise<void> => {
+    const trade = selectedTrade;
+    if (!trade || annotBusy) return;
+    const text = noteDraft.trim();
+    if (text === "") return;
+    if (text.length > ANNOTATION_MAX_TEXT) {
+      setAnnotError(`Текст длиннее ${ANNOTATION_MAX_TEXT} символов`);
+      return;
+    }
+    const author = currentAuthor();
+    const temp: DiaryAnnotation = {
+      id: nextTempId(),
+      kind: "note",
+      trade_key: tradeRef(trade),
+      text,
+      author,
+      created_ms: Date.now(),
+      pending: true,
+    };
+    commitAnnotations([...annotationsRef.current, temp]);
+    setNoteDraft("");
+    setAnnotError("");
+    setAnnotBusy(true);
+    const result = await postAnnotation({
+      action: "add_note",
+      trade_key: temp.trade_key,
+      text,
+      author,
+    });
+    if (result.ok) {
+      const rest = annotationsRef.current.filter(
+        (item) => item.pending && item.id !== temp.id,
+      );
+      commitAnnotations(mergeAnnotations(result.items, rest));
+    } else if (result.status >= 400 && result.status < 500) {
+      commitAnnotations(annotationsRef.current.filter((item) => item.id !== temp.id));
+      setAnnotError(result.error);
+    } else {
+      setAnnotError("Сервер недоступен — запись сохранена локально");
+    }
+    setAnnotBusy(false);
+  };
+
+  const addLevel = async (): Promise<void> => {
+    const trade = selectedTrade;
+    if (!trade || annotBusy) return;
+    const rawPrice = levelPriceDraft.trim().replace(",", ".");
+    const price = Number(rawPrice);
+    if (rawPrice === "" || !Number.isFinite(price) || price <= 0 || price > 1e15) {
+      setAnnotError("Укажите корректную цену уровня");
+      return;
+    }
+    const label = levelLabelDraft.trim();
+    if (label.length > ANNOTATION_MAX_LABEL) {
+      setAnnotError(`Подпись длиннее ${ANNOTATION_MAX_LABEL} символов`);
+      return;
+    }
+    const author = currentAuthor();
+    const temp: DiaryAnnotation = {
+      id: nextTempId(),
+      kind: "level",
+      trade_key: tradeRef(trade),
+      price,
+      label,
+      author,
+      created_ms: Date.now(),
+      pending: true,
+    };
+    commitAnnotations([...annotationsRef.current, temp]);
+    setLevelPriceDraft("");
+    setLevelLabelDraft("");
+    setAnnotError("");
+    setAnnotBusy(true);
+    const result = await postAnnotation({
+      action: "add_level",
+      trade_key: temp.trade_key,
+      price,
+      label,
+      author,
+    });
+    if (result.ok) {
+      const rest = annotationsRef.current.filter(
+        (item) => item.pending && item.id !== temp.id,
+      );
+      commitAnnotations(mergeAnnotations(result.items, rest));
+    } else if (result.status >= 400 && result.status < 500) {
+      commitAnnotations(annotationsRef.current.filter((item) => item.id !== temp.id));
+      setAnnotError(result.error);
+    } else {
+      setAnnotError("Сервер недоступен — уровень сохранён локально");
+    }
+    setAnnotBusy(false);
+  };
+
+  const removeAnnotation = async (item: DiaryAnnotation): Promise<void> => {
+    if (annotBusy) return;
+    setAnnotError("");
+    if (item.pending) {
+      commitAnnotations(annotationsRef.current.filter((entry) => entry.id !== item.id));
+      return;
+    }
+    setAnnotBusy(true);
+    const result = await postAnnotation({ action: "delete", id: item.id });
+    if (result.ok) {
+      const rest = annotationsRef.current.filter((entry) => entry.pending);
+      commitAnnotations(mergeAnnotations(result.items, rest));
+    } else {
+      setAnnotError(result.error);
+    }
+    setAnnotBusy(false);
+  };
+
   if (loading) {
     return (
       <div className="diary-page">
@@ -594,7 +884,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
             positions={positions}
             symbol={activeSymbol}
             candles={candles}
-            drawings={drawings}
+            drawings={shownDrawings}
             nearPrices={chartPrices}
             overview={overview}
             note={
@@ -603,6 +893,134 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 : candleError || offscreenNote
             }
             selectedRef={selectedRef}
+            overlay={
+              selectedTrade ? (
+                <div className="diary-annot">
+                  <button
+                    type="button"
+                    className="diary-annot-btn"
+                    aria-expanded={annotOpen}
+                    title="Заметка или уровень к выбранной сделке"
+                    onClick={() => {
+                      setAnnotOpen((value) => !value);
+                      setAnnotError("");
+                    }}
+                  >
+                    ✎ {selectedAnnotations.length > 0 ? selectedAnnotations.length : "Заметка"}
+                  </button>
+                  {annotOpen && (
+                    <div className="diary-annot-pop">
+                      <div className="diary-annot-head">
+                        <strong>
+                          {selectedTrade.symbol} · {fmtPrice(selectedTrade.entry_price)} →{" "}
+                          {fmtPrice(selectedTrade.exit_price)}
+                        </strong>
+                        <button
+                          type="button"
+                          className="diary-annot-x"
+                          aria-label="Закрыть заметки"
+                          onClick={() => setAnnotOpen(false)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <div className="diary-annot-list">
+                        {selectedAnnotations.length === 0 ? (
+                          <span className="diary-annot-empty">Пока пусто</span>
+                        ) : (
+                          selectedAnnotations.map((item) => (
+                            <div className="diary-annot-item" key={item.id}>
+                              <span className={"diary-annot-tag " + item.kind}>
+                                {item.kind === "note" ? "Текст" : "Уровень"}
+                              </span>
+                              <span className="diary-annot-body">
+                                {item.kind === "note" ? (
+                                  item.text
+                                ) : (
+                                  <>
+                                    <b>{fmtPrice(item.price ?? Number.NaN)}</b>
+                                    {item.label ? ` · ${item.label}` : ""}
+                                  </>
+                                )}
+                                <span className="diary-annot-meta">
+                                  {item.author}
+                                  {item.pending ? " · не отправлено" : ""}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="diary-annot-del"
+                                title="Удалить"
+                                aria-label="Удалить"
+                                disabled={annotBusy}
+                                onClick={() => void removeAnnotation(item)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <form
+                        className="diary-annot-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void addNote();
+                        }}
+                      >
+                        <textarea
+                          className="diary-annot-text"
+                          rows={2}
+                          maxLength={ANNOTATION_MAX_TEXT}
+                          placeholder="Текст заметки…"
+                          value={noteDraft}
+                          onChange={(event) => setNoteDraft(event.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-sm b-acc"
+                          disabled={annotBusy || noteDraft.trim() === ""}
+                        >
+                          Добавить текст
+                        </button>
+                      </form>
+                      <form
+                        className="diary-annot-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void addLevel();
+                        }}
+                      >
+                        <div className="diary-annot-row">
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            placeholder={`цена, напр. ${fmtPrice(selectedTrade.entry_price)}`}
+                            value={levelPriceDraft}
+                            onChange={(event) => setLevelPriceDraft(event.target.value)}
+                          />
+                          <input
+                            type="text"
+                            maxLength={ANNOTATION_MAX_LABEL}
+                            placeholder="подпись"
+                            value={levelLabelDraft}
+                            onChange={(event) => setLevelLabelDraft(event.target.value)}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-sm b-dim"
+                          disabled={annotBusy || levelPriceDraft.trim() === ""}
+                        >
+                          Добавить уровень
+                        </button>
+                      </form>
+                      {annotError && <div className="diary-annot-err">{annotError}</div>}
+                    </div>
+                  )}
+                </div>
+              ) : null
+            }
           />
 
         </div>
@@ -692,6 +1110,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 {sortedTrades.map((t) => {
                   const ref = tradeRef(t);
                   const sel = ref === selectedRef;
+                  const noteCount = annotationsByTrade.get(ref)?.length ?? 0;
                   // Only the charted symbol has bars loaded, so other symbols show
                   // "—" rather than a made-up excursion.
                   const review = reviewByRef.get(ref);
@@ -748,7 +1167,13 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                       <td className={"num" + ((review?.maeR ?? 0) > 1 ? " neg" : "")}>
                         {fmtExcursion(review?.maeR ?? null, review?.maePct ?? null, "−")}
                       </td>
-                      <td className={"exit-kind " + (review?.kind ?? "manual")}>
+                      <td
+                        className={
+                          "exit-kind " + (review?.kind ?? "manual") +
+                          (noteCount > 0 ? " annotated" : "")
+                        }
+                        title={noteCount > 0 ? `Заметок и уровней: ${noteCount}` : undefined}
+                      >
                         {review ? KIND_LABEL[review.kind] : "—"}
                       </td>
                     </tr>
@@ -799,6 +1224,7 @@ function DiaryChart({
   overview,
   note,
   selectedRef,
+  overlay,
 }: {
   trades: DiaryTrade[];
   positions: DiaryPosition[];
@@ -810,6 +1236,8 @@ function DiaryChart({
   overview: boolean;
   note: string;
   selectedRef: string;
+  /** Annotation card of the selected trade (absolute, never layout-affecting). */
+  overlay?: ReactNode;
 }): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -995,6 +1423,7 @@ function DiaryChart({
       ) : note ? (
         <div className="diary-note warn">{note}</div>
       ) : null}
+      {overlay}
     </div>
   );
 }
