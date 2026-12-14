@@ -34,6 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -3267,6 +3268,267 @@ fn http_file_response(status: u16, reason: &str, content_type: &str, body: &[u8]
     out
 }
 
+/// One parsed header value. The request head is a `&str` of raw bytes, so the
+/// value borrows it — callers clone only what outlives the call.
+fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (header, value) = line.split_once(':')?;
+        header
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim())
+    })
+}
+
+/// Quality assigned to `name` in an `Accept-Encoding` header (0 = refused or
+/// absent). Handles `gzip;q=0.8` and case-insensitive tokens; `*` is ignored
+/// on purpose because both variants we can serve are named explicitly.
+fn encoding_quality(header: &str, name: &str) -> f32 {
+    for part in header.split(',') {
+        let mut bits = part.split(';');
+        let token = bits.next().unwrap_or("").trim();
+        if !token.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let mut quality = 1.0f32;
+        for parameter in bits {
+            if let Some(value) = parameter.trim().strip_prefix("q=") {
+                quality = value.parse().unwrap_or(0.0);
+            }
+        }
+        return quality;
+    }
+    0.0
+}
+
+/// Does an `If-None-Match` header name this tag? Weak comparisons are enough
+/// for a static file, so `W/` is stripped.
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == "*" || candidate == etag
+    })
+}
+
+/// A cached static body. `len` + `mtime` invalidate it automatically after a
+/// rebuild; `Arc` means concurrent requests share one allocation.
+struct CachedBody {
+    len: u64,
+    mtime: u128,
+    body: Arc<Vec<u8>>,
+}
+
+static STATIC_BODIES: OnceLock<Mutex<HashMap<PathBuf, CachedBody>>> = OnceLock::new();
+
+fn file_version(meta: &std::fs::Metadata) -> (u64, u128) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime)
+}
+
+/// Read a file through a small in-memory cache.
+///
+/// A page load asks for the same handful of large assets; reading them from
+/// disk on every request is pointless. The cache is bounded and self-invalidating
+/// on mtime/size, so a rebuild is picked up without a restart.
+fn read_asset(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<Arc<Vec<u8>>> {
+    let (len, mtime) = file_version(meta);
+    let cache = STATIC_BODIES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.get(path) {
+        if entry.len == len && entry.mtime == mtime {
+            return Ok(entry.body.clone());
+        }
+    }
+    let body = Arc::new(std::fs::read(path)?);
+    if guard.len() > 128 {
+        guard.clear();
+    }
+    guard.insert(
+        path.to_path_buf(),
+        CachedBody {
+            len,
+            mtime,
+            body: body.clone(),
+        },
+    );
+    Ok(body)
+}
+
+/// Header of a static 200 (or 304) response. `Content-Encoding`/`ETag`/`Vary`
+/// are what turn a reload into a 304 instead of another half-megabyte of wasm.
+fn http_static_head(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    content_length: usize,
+    cache: &str,
+    etag: &str,
+    encoding: Option<&str>,
+) -> String {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {content_length}\r\n\
+         Cache-Control: {cache}\r\n\
+         ETag: {etag}\r\n\
+         Vary: Accept-Encoding\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n"
+    );
+    if let Some(encoding) = encoding {
+        head.push_str(&format!("Content-Encoding: {encoding}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+/// Pre-compressed sibling (`file.br` / `file.gz`) when it exists and is not
+/// older than the source. A stale sibling is ignored instead of serving an
+/// obsolete module.
+fn compressed_sibling(file: &Path, suffix: &str, source_mtime: u128) -> Option<PathBuf> {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(suffix);
+    let sibling = PathBuf::from(name);
+    let meta = std::fs::metadata(&sibling).ok()?;
+    let (len, mtime) = file_version(&meta);
+    (len > 0 && mtime >= source_mtime).then_some(sibling)
+}
+
+/// Serve one built asset with content negotiation, ETag/304 and the right
+/// cache policy. `index.html` is never compressed (a tiny body that is also
+/// rewritten per request with the page's origin).
+fn static_response(
+    file: &Path,
+    origin: Option<&str>,
+    accept_encoding: &str,
+    if_none_match: Option<&str>,
+) -> Vec<u8> {
+    let meta = match std::fs::metadata(file) {
+        Ok(meta) => meta,
+        Err(error) => {
+            log!("[web] cannot stat {}: {error}", file.display());
+            return http_file_response(
+                500,
+                "Internal Server Error",
+                "text/plain; charset=utf-8",
+                b"cannot read file",
+                "no-store",
+            );
+        }
+    };
+    let (_, source_mtime) = file_version(&meta);
+    let is_index = file
+        .file_name()
+        .map(|name| name == "index.html")
+        .unwrap_or(false);
+    let is_wasm = file
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("wasm"))
+        .unwrap_or(false);
+    let hashed_asset = file
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name == "assets")
+        .unwrap_or(false);
+
+    // Brotli first (smallest), then gzip, but only when the browser asked for
+    // it and a fresh build-time sibling exists.
+    let mut encoding: Option<&'static str> = None;
+    let mut source = file.to_path_buf();
+    if !is_index {
+        let candidates = [
+            ("br", ".br", "br", encoding_quality(accept_encoding, "br")),
+            ("gzip", ".gz", "gzip", encoding_quality(accept_encoding, "gzip")),
+        ];
+        for (_, suffix, label, quality) in candidates {
+            if quality <= 0.0 {
+                continue;
+            }
+            if let Some(sibling) = compressed_sibling(file, suffix, source_mtime) {
+                source = sibling;
+                encoding = Some(label);
+                break;
+            }
+        }
+    }
+
+    let source_meta = std::fs::metadata(&source).unwrap_or(meta);
+    let (source_len, _) = file_version(&source_meta);
+    // `index.html` is rewritten with the origin it was served from, so its tag
+    // must include that origin: a 304 for a different `Host` would leave the
+    // page dialling the previous one.
+    let etag = if is_index {
+        format!(
+            "\"index-{source_len:x}-{source_mtime:x}-{}\"",
+            origin.unwrap_or("")
+        )
+    } else {
+        match encoding {
+            Some(encoding) => format!("\"{source_len:x}-{source_mtime:x}-{encoding}\""),
+            None => format!("\"{source_len:x}-{source_mtime:x}\""),
+        }
+    };
+    let cache = if is_index {
+        "no-store"
+    } else if is_wasm {
+        // Stored but revalidated: the worker fetches it once per page load,
+        // an unchanged file answers 304 with no body.
+        "no-cache"
+    } else if hashed_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+
+    if if_none_match.is_some_and(|header| etag_matches(header, &etag)) {
+        return http_static_head(304, "Not Modified", content_type(file), 0, cache, &etag, encoding)
+            .into_bytes();
+    }
+
+    let body = match read_asset(&source, &source_meta) {
+        Ok(body) => body,
+        Err(error) => {
+            log!("[web] cannot read {}: {error}", source.display());
+            return http_file_response(
+                500,
+                "Internal Server Error",
+                "text/plain; charset=utf-8",
+                b"cannot read file",
+                "no-store",
+            );
+        }
+    };
+    if is_index {
+        let mut body = body.as_ref().clone();
+        if let Some(origin) = origin {
+            body = inject_origin(&String::from_utf8_lossy(&body), origin).into_bytes();
+        }
+        let mut response =
+            http_static_head(200, "OK", content_type(file), body.len(), cache, &etag, None)
+                .into_bytes();
+        response.extend_from_slice(&body);
+        return response;
+    }
+    let mut response = http_static_head(
+        200,
+        "OK",
+        content_type(file),
+        body.len(),
+        cache,
+        &etag,
+        encoding,
+    )
+    .into_bytes();
+    response.extend_from_slice(&body);
+    response
+}
+
 /// 400 with the validation message the browser will show.
 fn bad_request(message: &str) -> Vec<u8> {
     let body = serde_json::to_string(&json!({ "error": message })).unwrap_or_default();
@@ -3445,10 +3707,7 @@ fn inject_origin(html: &str, origin: &str) -> String {
 /// `Host` header of the request, restricted to characters that are safe to
 /// embed in an HTML script tag.
 fn request_host(head: &str) -> Option<String> {
-    let value = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case("host").then(|| value.trim())
-    })?;
+    let value = request_header(head, "host")?;
     let safe = !value.is_empty()
         && value
             .chars()
@@ -3507,6 +3766,10 @@ async fn handle_http_request(
         };
         format!("{proto}://{host}")
     });
+    let accept_encoding = request_header(&head, "accept-encoding")
+        .unwrap_or("")
+        .to_string();
+    let if_none_match = request_header(&head, "if-none-match").map(str::to_string);
 
     // Send one job to the engine and wait for its reply (bounded — the
     // engine may be busy warming caches).
@@ -3582,39 +3845,12 @@ async fn handle_http_request(
                 .as_deref()
                 .and_then(|root| static_file(root, &path));
             match (web.as_ref(), file) {
-                (Some(_), Some(file)) => match std::fs::read(&file) {
-                    Ok(mut body) => {
-                        let is_index = file
-                            .file_name()
-                            .map(|name| name == "index.html")
-                            .unwrap_or(false);
-                        if is_index {
-                            if let Some(origin) = origin.as_deref() {
-                                body =
-                                    inject_origin(&String::from_utf8_lossy(&body), origin).into_bytes();
-                            }
-                        }
-                        let cache = if is_index
-                            || file.extension().map(|ext| ext == "wasm").unwrap_or(false)
-                        {
-                            // A rebuilt wasm must be picked up on the next reload.
-                            "no-store"
-                        } else {
-                            "public, max-age=3600"
-                        };
-                        http_file_response(200, "OK", content_type(&file), &body, cache)
-                    }
-                    Err(e) => {
-                        log!("[web] cannot read {}: {e}", file.display());
-                        http_file_response(
-                            500,
-                            "Internal Server Error",
-                            "text/plain; charset=utf-8",
-                            b"cannot read file",
-                            "no-store",
-                        )
-                    }
-                },
+                (Some(_), Some(file)) => static_response(
+                    &file,
+                    origin.as_deref(),
+                    &accept_encoding,
+                    if_none_match.as_deref(),
+                ),
                 (Some(_), None) => http_file_response(
                     404,
                     "Not Found",
@@ -5402,6 +5638,114 @@ mod tests {
         let bad = "GET / HTTP/1.1\r\nHost: evil\"><script>alert(1)</script>\r\n\r\n";
         assert_eq!(request_host(bad), None);
         assert_eq!(request_host("GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn accept_encoding_and_etag_are_parsed_conservatively() {
+        assert_eq!(encoding_quality("gzip, deflate, br", "br"), 1.0);
+        assert_eq!(encoding_quality("gzip;q=0.8, br;q=0", "br"), 0.0);
+        assert_eq!(encoding_quality("GZIP", "gzip"), 1.0);
+        assert_eq!(encoding_quality("deflate", "gzip"), 0.0);
+        assert_eq!(encoding_quality("", "gzip"), 0.0);
+        assert!(etag_matches("\"abc\"", "\"abc\""));
+        assert!(etag_matches("W/\"abc\"", "\"abc\""));
+        assert!(etag_matches("\"other\", \"abc\"", "\"abc\""));
+        assert!(etag_matches("*", "\"abc\""));
+        assert!(!etag_matches("\"abcd\"", "\"abc\""));
+        assert!(!etag_matches("", "\"abc\""));
+    }
+
+    #[test]
+    fn static_response_prefers_brotli_then_gzip_and_supports_304() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|age| age.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "simccxt-static-http-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let file = root.join("assets/app.js");
+        std::fs::write(&file, b"console.log(1);").unwrap();
+        std::fs::write(root.join("assets/app.js.gz"), b"GZIP-BODY").unwrap();
+        std::fs::write(root.join("assets/app.js.br"), b"BR-BODY").unwrap();
+
+        let br = String::from_utf8_lossy(&static_response(
+            &file,
+            None,
+            "gzip, deflate, br",
+            None,
+        ))
+        .into_owned();
+        assert!(br.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(br.contains("Content-Encoding: br\r\n"));
+        assert!(br.contains("Cache-Control: public, max-age=31536000, immutable\r\n"));
+        assert!(br.contains("Content-Length: 7\r\n"));
+        assert!(br.ends_with("BR-BODY"));
+
+        let gzip =
+            String::from_utf8_lossy(&static_response(&file, None, "gzip", None)).into_owned();
+        assert!(gzip.contains("Content-Encoding: gzip\r\n"));
+        assert!(gzip.ends_with("GZIP-BODY"));
+
+        let identity =
+            String::from_utf8_lossy(&static_response(&file, None, "identity", None)).into_owned();
+        assert!(!identity.contains("Content-Encoding:"));
+        assert!(identity.ends_with("console.log(1);"));
+
+        let etag = gzip
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .expect("etag is sent")
+            .to_string();
+        let not_modified =
+            String::from_utf8_lossy(&static_response(&file, None, "gzip", Some(&etag))).into_owned();
+        assert!(not_modified.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(not_modified.contains(&format!("ETag: {etag}\r\n")));
+        assert!(not_modified.ends_with("\r\n\r\n"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wasm_is_revalidated_and_index_is_never_cached() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|age| age.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "simccxt-static-wasm-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("simccxt_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(root.join("index.html"), "<head></head>").unwrap();
+
+        let wasm = String::from_utf8_lossy(&static_response(
+            &root.join("simccxt_wasm.wasm"),
+            None,
+            "gzip",
+            None,
+        ))
+        .into_owned();
+        assert!(wasm.contains("Cache-Control: no-cache\r\n"));
+        assert!(wasm.contains("Content-Type: application/wasm\r\n"));
+
+        let index = String::from_utf8_lossy(&static_response(
+            &root.join("index.html"),
+            Some("http://localhost:1"),
+            "gzip",
+            None,
+        ))
+        .into_owned();
+        assert!(index.contains("Cache-Control: no-store\r\n"));
+        assert!(index.contains("__SIMCCXT_ORIGIN__"));
+        assert!(!index.contains("Content-Encoding:"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // -- market-data fallback proxy ------------------------------------------

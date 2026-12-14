@@ -11,7 +11,7 @@
     "dev": "npm run build:wasm && vite",
     "build:wasm": "node scripts/build-wasm.mjs",
     "build:wasm:force": "node scripts/build-wasm.mjs --force",
-    "build": "npm run build:wasm && tsc --noEmit && vite build",
+    "build": "npm run build:wasm && tsc --noEmit && vite build && node scripts/precompress.mjs",
     "preview": "vite preview",
     "test": "node --test test/"
   },

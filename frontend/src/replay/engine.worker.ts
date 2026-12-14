@@ -149,7 +149,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       speed = message.speed;
       const { type: _type, ...input } = message;
       const response = await fetch(new URL("/simccxt_wasm.wasm", self.location.origin), {
-        cache: "no-cache",
+        // The server sends `Cache-Control: no-cache` + a strong ETag, so a
+        // reload revalidates and gets a bodyless 304 instead of 490 KiB.
+        cache: "default",
       });
       if (!response.ok) {
         throw new Error(
