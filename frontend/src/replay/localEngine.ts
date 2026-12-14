@@ -623,6 +623,27 @@ export function isLocalEngineActive(): boolean {
   return worker !== null && ready;
 }
 
+/** Engine instance currently owning this tab ("" before the first init). */
+export function currentEngineId(): string {
+  return engineId;
+}
+
+/** Stable id used for fills persisted before they carried an engine id. */
+export function legacyHistoryEngine(): string {
+  return legacyHistoryEngineId();
+}
+
+/**
+ * Stop/TP and exit verdicts accumulated by this browser: the preserved copy
+ * plus anything this tab added. The diary uses this instead of asking the
+ * server, so opening your own review stays entirely local.
+ */
+export function localDiaryMetadata(): {
+  exitReasons: Record<string, string>;
+} {
+  return { exitReasons: { ...loadStoredExitReasons(), ...localExitReasons } };
+}
+
 /**
  * Pause the tab's replay engine. A tab that lost its session to another tab
  * must stop producing bars and fills: a phantom replay would otherwise keep

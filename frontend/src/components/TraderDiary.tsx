@@ -49,6 +49,7 @@ import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom
 import { DrawingEngine } from "../chart/primitives/engine";
 import type { Drawing } from "../state/store";
 import { buildReview } from "../trade/review";
+import { buildLocalDiary } from "../trade/localDiary";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
 import { resolveExchange } from "../market/exchanges";
@@ -106,17 +107,22 @@ function backToTerminal(event: MouseEvent<HTMLAnchorElement>): void {
 }
 
 /**
- * Read-only diary of one ONLINE trader, addressed by `?trader=<nick>`.
+ * Read-only diary of one trader, addressed by `?trader=<nick>`.
  *
- * Deliberately isolated from the terminal: it opens NO WebSocket (the session
- * belongs to the original tab), only fetches the page's own HTTP API (see
- * `apiUrl`), and renders the engine's FIFO-reconstructed round trips with
- * entry/exit markers on a bar chart.
+ * Own nick: rebuilt directly from this browser's persisted fills/protections/
+ * drawings — no HTTP, no spinner. Someone else's nick: isolated from the
+ * terminal, opens no WebSocket (the session belongs to the original tab), and
+ * fetches the read-only HTTP API (see `apiUrl`).
  */
 export function TraderDiary({ nick }: { nick: string }): JSX.Element {
-  const [diary, setDiary] = useState<DiaryData | null>(null);
+  // Own diary: the browser already holds every fill, protection and drawing it
+  // produced. Build it synchronously and never ask the server — opening "Мои
+  // сделки" used to reload the page and fetch a JSON the browser could answer
+  // itself. Other people's diaries still use the read-only HTTP API.
+  const [initialLocal] = useState(() => buildLocalDiary(nick));
+  const [diary, setDiary] = useState<DiaryData | null>(initialLocal);
   const [error, setError] = useState<string>("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(initialLocal === null);
   const [candles, setCandles] = useState<CandleRow[]>([]);
   const [candleError, setCandleError] = useState<string>("");
   const [symbol, setSymbol] = useState<string>("");
@@ -256,6 +262,13 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
 
   // Diary JSON (404 ⇒ the trader disconnected while we were loading).
   useEffect(() => {
+    const local = buildLocalDiary(nick);
+    if (local) {
+      setDiary(local);
+      setError("");
+      setLoading(false);
+      return;
+    }
     let alive = true;
     setLoading(true);
     setError("");
