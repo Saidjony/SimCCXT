@@ -11,6 +11,8 @@ import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS, formatMoney } from "../types/protocol";
 import { subscribeSim, sendSim, warmMarketData, getConnection } from "../websocket/connection";
 import { store } from "../state/store";
+import { pauseLocalEngine } from "../replay/localEngine";
+import { navigateToDiary } from "./route";
 
 /** Connection + data-age badge: "connected · data 2s ago" vs "connecting…". */
 function ConnBadge(): JSX.Element {
@@ -251,14 +253,24 @@ export function TradingTerminal(): JSX.Element {
         {serverNick && (
           <>
             <span className="nick-badge">вы: {serverNick}</span>
-            {/* Same tab on purpose: the terminal unloads, the server parks the
-                session, and "← к терминалу" re-attaches that exact session.
-                A second tab shares the browser token and takes the one
-                session over (the old tab pauses), so either way works. */}
+            {/* In place: the page-level socket, the replay worker and the
+                candle cache survive, so the diary opens without a document
+                load. Modified clicks still open a normal new tab. */}
             <a
               className="btn b-dim"
               href={`?trader=${encodeURIComponent(serverNick)}`}
               title="Открыть свой дневник сделок"
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) {
+                  return;
+                }
+                event.preventDefault();
+                // Freeze the ledger before the diary snapshot is built: a
+                // worker tick between the click and the effect would add a
+                // fill the review page never shows.
+                pauseLocalEngine();
+                navigateToDiary(serverNick);
+              }}
             >
               Мои сделки
             </a>

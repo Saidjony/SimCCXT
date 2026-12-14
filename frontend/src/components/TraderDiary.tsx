@@ -19,7 +19,7 @@ import type {
 import type { CandleRow, DiaryData, DiaryPosition, DiaryTrade } from "../types/protocol";
 import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS } from "../types/protocol";
-import { apiUrl } from "../websocket/connection";
+import { apiUrl, setMarketWarmPaused } from "../websocket/connection";
 import {
   chartWindows,
   defaultDiarySymbol,
@@ -44,12 +44,14 @@ import {
   tradeHourHistogram,
   tradeRef,
 } from "../trade/diary";
+import { isInAppDiary } from "../app/route";
 import { drawingPadding, priceAxisFormat } from "../chart/overlays";
 import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
 import { DrawingEngine } from "../chart/primitives/engine";
 import type { Drawing } from "../state/store";
 import { buildReview } from "../trade/review";
 import { buildLocalDiary } from "../trade/localDiary";
+import { pauseLocalEngine } from "../replay/localEngine";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
 import { resolveExchange } from "../market/exchanges";
@@ -85,13 +87,19 @@ interface SortState {
  * Return to the terminal without ever creating a second live socket for the
  * same session token.
  *
- * - Opened in this tab (the "Мои сделки" link): go back through history, which
- *   re-attaches the session the server parked when the terminal unloaded.
+ * - Opened in this tab (the "Мои сделки" link): the diary was pushed onto
+ *   history in place, so `history.back()` triggers `popstate` and switches the
+ *   view without a page load (the socket never closed).
  * - Opened in its own tab (challenge board): close it, so the terminal in the
  *   original tab keeps its socket and its stats.
  * - Standalone deep link: fall back to the plain "/" navigation.
  */
 function backToTerminal(event: MouseEvent<HTMLAnchorElement>): void {
+  if (isInAppDiary()) {
+    event.preventDefault();
+    window.history.back();
+    return;
+  }
   if (window.history.length > 1) {
     event.preventDefault();
     window.history.back();
@@ -132,6 +140,22 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const [overview, setOverview] = useState(false);
   /** Candles are being (re)loaded: the chart should say so, not "no bars". */
   const [chartLoading, setChartLoading] = useState(false);
+
+  // The replay worker survives in-place navigation. Stop it while the review
+  // page is open: a running clock would keep producing fills behind a ledger
+  // snapshot that no longer matches them. Opening the diary is a review, and
+  // coming back leaves the replay paused — the same state a page load gives.
+  useEffect(() => {
+    if (initialLocal) pauseLocalEngine();
+  }, [initialLocal]);
+
+  // A diary is a local view: do not keep warming watchlist coins in the
+  // background. The terminal restarts the warm-up (debounced, cache-aware) on
+  // the way back.
+  useEffect(() => {
+    setMarketWarmPaused(true);
+    return () => setMarketWarmPaused(false);
+  }, []);
 
   const trades: DiaryTrade[] = diary?.trades ?? [];
   const positions: DiaryPosition[] = diary?.positions ?? [];

@@ -42,6 +42,13 @@ export function subscribeSim(
  */
 let warming = false;
 let warmAgain = false;
+/**
+ * Set while a non-terminal view (the diary) is open. The warm-up loop keeps
+ * downloading the watchlist coin by coin; without a gate, opening your own
+ * diary in place would show a page that is supposed to be local while klines
+ * of unrelated coins kept arriving in the background.
+ */
+let warmSuspended = false;
 export interface MarketTarget {
   symbol: string;
   exchange: ExchangeId;
@@ -58,6 +65,10 @@ function uniqueTargets(targets: readonly MarketTarget[]): MarketTarget[] {
     out.push(target);
   }
   return out;
+}
+
+export function setMarketWarmPaused(paused: boolean): void {
+  warmSuspended = paused;
 }
 
 export function warmMarketData(targets: readonly MarketTarget[]): void {
@@ -106,6 +117,7 @@ export function warmMarketData(targets: readonly MarketTarget[]): void {
           if (didFail) failed += 1;
         },
         shouldStop: () => {
+          if (warmSuspended) return true;
           const current = getState();
           // A new date window makes the rest moot; the effect that re-ran the
           // warm-up starts the right batch. The selected venue is NOT a

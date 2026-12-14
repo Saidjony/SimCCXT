@@ -3,8 +3,8 @@ import { TradingTerminal } from "./TradingTerminal";
 import { TraderDiary } from "../components/TraderDiary";
 import { lookupMarketsSim, warmMarketData } from "../websocket/connection";
 import { getState, quoteKey, useSim } from "../state/store";
-import { traderFromSearch } from "../trade/diary";
 import { useGlobalReplayHotkeys } from "./useGlobalReplayHotkeys";
+import { useTraderRoute } from "./route";
 
 /**
  * Background market-data loader.
@@ -61,14 +61,19 @@ export function useBackgroundPreload(): void {
  * of an online trader (pure HTTP, no WebSocket — the session belongs to the
  * original tab), anything else is the terminal. The preload hook lives in
  * `Terminal` so hooks are never called conditionally here.
+ *
+ * Own diary navigation is in place (see `app/route.ts`): the terminal unmounts
+ * but the page-level socket and the replay worker survive, so going back does
+ * not reload the document or re-read the candle cache.
  */
 export function App(): JSX.Element {
   // Replay hotkeys belong to the page, not to the chart component: they keep
   // working when the terminal is scrolled, when a sidebar button has focus and
-  // when a read-only page is open. The hook itself is inert without a local
-  // engine, so the diary page is not hijacked.
-  useGlobalReplayHotkeys();
-  const trader = traderFromSearch(window.location.search);
+  // when a read-only page is open. They are disabled while a diary is shown:
+  // the worker may still exist (in-place navigation) and must not be stepped
+  // behind the review page.
+  const trader = useTraderRoute();
+  useGlobalReplayHotkeys(trader === null);
   if (trader) return <TraderDiary nick={trader} />;
   return <Terminal />;
 }

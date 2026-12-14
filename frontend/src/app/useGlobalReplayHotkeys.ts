@@ -22,9 +22,13 @@ function isTextEntry(target: EventTarget | null): boolean {
  *
  * The terminal runs its replay in a Web Worker (`isLocalEngineActive`); on a
  * read-only page there is no engine, so every key is left to the browser.
+ * `enabled` is false while the diary is open: in-place navigation keeps the
+ * worker alive, but stepping or pausing the replay from behind the review page
+ * would change the ledger the page is showing.
  */
-export function useGlobalReplayHotkeys(): void {
+export function useGlobalReplayHotkeys(enabled = true): void {
   useEffect(() => {
+    if (!enabled) return;
     const stepSpeed = (dir: 1 | -1): void => {
       const speed = nextSpeed(getState().replay.speed, dir);
       store.setReplaySpeed(speed); // optimistic: chained presses read this back
@@ -57,5 +61,5 @@ export function useGlobalReplayHotkeys(): void {
 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [enabled]);
 }
