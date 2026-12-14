@@ -144,6 +144,11 @@ export function requestLocalSync(replaceFills = false): void {
  */
 export function restoreLocalHistory(): void {
   restoreHistoryOnNextSync = true;
+  // The server session is fresh: mirror the whole protection/verdict maps
+  // once, then only deltas.
+  mirrorAllMetadataOnNextSync = true;
+  sentEntryProtections.clear();
+  sentExitReasons.clear();
   // The engine may already be running (server restart, not a page reload) and
   // hold fills that `pendingSyncFills` considers already seen. Send its whole
   // snapshot once so a fresh session gets them too.
@@ -209,6 +214,9 @@ export function clearLocalSymbol(symbol: string = getState().symbol): void {
       exchange: state.exchange,
       range: state.replayWindow,
     });
+    // The remaining maps just reached the server in full.
+    sentEntryProtections = new Set(Object.keys(localEntryProtections));
+    sentExitReasons = new Set(Object.keys(localExitReasons));
   }
 }
 
@@ -259,6 +267,17 @@ let restoreHistoryOnNextSync = false;
 let mirrorAllFillsOnNextSync = false;
 let localEntryProtections: Record<string, Record<string, unknown>> = {};
 let localExitReasons: Record<string, string> = {};
+/** Keys already mirrored to the server; reload/restore starts a fresh session. */
+let sentEntryProtections = new Set<string>();
+let sentExitReasons = new Set<string>();
+/**
+ * A fresh session (page reload, server restart, parked-session restore) has
+ * none of the metadata the browser accumulated, so the first sync sends it in
+ * full. Later heartbeats only carry keys that were never mirrored.
+ */
+let mirrorAllMetadataOnNextSync = true;
+/** Account + clock of the last mirror, to skip a no-op heartbeat while paused. */
+let lastMirrorSignature = "";
 let syncTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingRenderSnapshot: LocalSnapshot | undefined;
 let renderTimer: ReturnType<typeof setTimeout> | undefined;
@@ -267,7 +286,7 @@ const seenFills = new Set<string>();
 const LOCAL_RENDER_INTERVAL_MS = 33;
 const LARGE_SERIES_RENDER_INTERVAL_MS = 200;
 const LARGE_SERIES_THRESHOLD = 10_000;
-const SERVER_SYNC_INTERVAL_MS = 500;
+const SERVER_SYNC_INTERVAL_MS = 1000;
 
 function newEngineId(): string {
   const webCrypto = globalThis.crypto;
@@ -425,11 +444,31 @@ function applyLocalSnapshot(snapshot: LocalSnapshot): void {
   lastRenderAt = Date.now();
 }
 
+/**
+ * Only the metadata the server has not received yet. `force` mirrors a fresh
+ * session's whole map (a reload/restore) and marks it as sent.
+ */
+function metadataDelta<T>(
+  all: Record<string, T>,
+  sent: Set<string>,
+  force: boolean,
+): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [key, value] of Object.entries(all)) {
+    if (force || !sent.has(key)) {
+      out[key] = value;
+      sent.add(key);
+    }
+  }
+  return out;
+}
+
 function flushLocalSync(): void {
   syncTimer = undefined;
   const snapshot = pendingSyncSnapshot;
   if (!snapshot || !syncLocal) return;
   const state = getState();
+  const account = displayAccount(snapshot.account);
   // Never replace the server's mirror with nothing: a page load starts this
   // engine with an empty fill list, and `replace_fills` would then wipe the
   // trader's diary. An empty replace is a no-op anyway, so merge instead.
@@ -438,9 +477,20 @@ function flushLocalSync(): void {
   const mirrorAll = mirrorAllFillsOnNextSync;
   const restoreHistory = restoreHistoryOnNextSync;
   const send = syncLocal;
+  const entryProtections = metadataDelta(
+    localEntryProtections,
+    sentEntryProtections,
+    mirrorAllMetadataOnNextSync || restoreHistory,
+  );
+  const exitReasons = metadataDelta(
+    localExitReasons,
+    sentExitReasons,
+    mirrorAllMetadataOnNextSync || restoreHistory,
+  );
+  mirrorAllMetadataOnNextSync = false;
   const common = {
     type: "local_sync" as const,
-    account: displayAccount(snapshot.account),
+    account,
     clear_symbol: clearSymbol ?? undefined,
     symbol: snapshot.symbol,
     timeframe: snapshot.timeframe,
@@ -461,14 +511,27 @@ function flushLocalSync(): void {
       });
     }
   }
-  send({
-    ...common,
-    fills: replaceFills || mirrorAll ? snapshot.fills.slice().reverse() : pendingSyncFills,
-    replace_fills: replaceFills,
-    engine_id: engineId,
-    entry_protections: localEntryProtections,
-    exit_reasons: localExitReasons,
-  });
+  const liveFills = replaceFills || mirrorAll ? snapshot.fills.slice().reverse() : pendingSyncFills;
+  const signature = `${snapshot.exchange}|${snapshot.symbol}|${snapshot.timeframe}|${account.equity}|${account.pnl.realized}|${account.pnl.unrealized}|${snapshot.replay.now_ms}|${snapshot.replay.paused}`;
+  const mustSend = restoreHistory
+    || replaceFills
+    || mirrorAll
+    || clearSymbol !== null
+    || liveFills.length > 0
+    || Object.keys(entryProtections).length > 0
+    || Object.keys(exitReasons).length > 0
+    || signature !== lastMirrorSignature;
+  if (mustSend) {
+    send({
+      ...common,
+      fills: liveFills,
+      replace_fills: replaceFills,
+      engine_id: engineId,
+      entry_protections: entryProtections,
+      exit_reasons: exitReasons,
+    });
+    lastMirrorSignature = signature;
+  }
   replaceFillsOnNextSync = false;
   restoreHistoryOnNextSync = false;
   mirrorAllFillsOnNextSync = false;

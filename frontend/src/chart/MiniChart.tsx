@@ -17,8 +17,12 @@ import { ChartCriteriaPicker } from "./ChartCriteriaPicker";
 import { DrawingEngine } from "./primitives/engine";
 import { publishCrosshair, subscribeCrosshair } from "./crosshairSync";
 
-import { TIMEFRAMES, timeframeOr, type Timeframe } from "../market/timeframes";
-import { aggregateCandles } from "../market/aggregate";
+import { TIMEFRAMES, BASE_TIMEFRAME, timeframeOr, type Timeframe } from "../market/timeframes";
+import {
+  aggregateCandles,
+  refreshAggregate,
+  sameSeriesTail,
+} from "../market/aggregate";
 
 /** Intervals the terminal offers: 5m (downloaded) + 1h and 1d (aggregated). */
 export const CHART_TIMEFRAMES: readonly Timeframe[] = TIMEFRAMES;
@@ -58,12 +62,17 @@ export function MiniChart({
   // pane's timeframe. This is what keeps every pane on the same clock and
   // price (main + minis read from one store instead of three sessions).
   const candlesBase = useSim((s) => s.candles);
-  const aggRef = useRef<{ source: readonly CandleRow[]; rows: CandleRow[] } | null>(null);
-  const candles = useMemo(() => paneBars(candlesBase, timeframe, aggRef), [candlesBase, timeframe]);
+  const candlesVersion = useSim((s) => s.candlesVersion);
+  const aggRef = useRef<PaneCache | null>(null);
+  const pane = useMemo(
+    () => paneBars(candlesBase, timeframe, fullReset, aggRef),
+    [candlesBase, timeframe, fullReset, candlesVersion],
+  );
+  const candles = pane.rows;
   const drawings = useSim((s) => s.drawings);
   const drawingsRef = useRef(drawings);
   drawingsRef.current = drawings;
-  const candleTimes = useMemo(() => candles.map((candle) => candle[0]), [candles]);
+  const candleTimes = pane.times;
   const candleTimesRef = useRef(candleTimes);
   candleTimesRef.current = candleTimes;
   const positionSizeUsdt = useSim((s) => s.positionSizeUsdt);
@@ -255,7 +264,7 @@ export function MiniChart({
     } else {
       chartRef.current?.timeScale().scrollToRealTime();
     }
-  }, [candles, timeframe, symbol, fullReset]);
+  }, [candles, candlesVersion, timeframe, symbol, fullReset]);
 
   // Store drawings -> this pane's primitives (same engine as the main chart).
   useEffect(() => {
@@ -311,22 +320,77 @@ export function MiniChart({
 }
 
 /**
- * The pane's bars: the SAME aggregation the replay engine and the main chart
- * use (`market/aggregate.ts`), so a 1h bar is identical everywhere.
+ * One pane's aggregated bars + their timestamps, refreshed incrementally.
  *
- * This pane used to carry its own aggregator. On an empty series it returned
- * the input unchanged, and the first render of every new series happens with
- * zero candles — so the shared buffer was handed back untouched under a label
- * that claimed hour-long buckets. One aggregator, one behaviour.
+ * Every replay tick replaces the forming 5m bar, so the source array is a new
+ * reference while all but its tail is identical. Re-aggregating 17k bars (and
+ * remapping every timestamp) twice a tick for two mini panes was pure waste:
+ * `refreshAggregate` rebuilds only the last bucket, and the 5m pane reuses the
+ * source rows directly.
  */
+interface PaneCache {
+  source: readonly CandleRow[];
+  timeframe: Timeframe;
+  rows: CandleRow[];
+  /** Row timestamps in ms — kept in lockstep with `rows`. */
+  times: number[];
+}
+
 function paneBars(
   base: readonly CandleRow[],
   timeframe: string,
-  cacheRef: React.MutableRefObject<{ source: readonly CandleRow[]; rows: CandleRow[] } | null>,
-): CandleRow[] {
+  reset: boolean,
+  cacheRef: { current: PaneCache | null },
+): PaneCache {
+  const tf = timeframeOr(timeframe, "5m");
   const cached = cacheRef.current;
-  if (cached && cached.source === base) return cached.rows;
-  const rows = aggregateCandles(base, timeframeOr(timeframe, "5m"));
-  cacheRef.current = { source: base, rows };
-  return rows;
+  if (cached && cached.source === base && cached.timeframe === tf) return cached;
+
+  if (!reset && cached && cached.timeframe === tf && sameSeriesTail(cached.source, base)) {
+    if (tf === BASE_TIMEFRAME) {
+      syncTimes(cached.times, cached.source, base);
+      cached.source = base;
+      cached.rows = base as CandleRow[];
+      return cached;
+    }
+    const rowStart = refreshAggregate(cached.rows, cached.source, base, tf);
+    if (rowStart >= 0) {
+      cached.times.length = rowStart;
+      for (let i = rowStart; i < cached.rows.length; i += 1) {
+        cached.times.push(cached.rows[i][0]);
+      }
+      cached.source = base;
+      return cached;
+    }
+  }
+
+  const rows = tf === BASE_TIMEFRAME ? (base as CandleRow[]) : aggregateCandles(base, tf);
+  const next: PaneCache = {
+    source: base,
+    timeframe: tf,
+    rows,
+    times: rows.map((row) => row[0]),
+  };
+  cacheRef.current = next;
+  return next;
+}
+
+/** The 5m pane used the source itself, so only appended bars/timestamps differ. */
+function syncTimes(
+  times: number[],
+  previous: readonly CandleRow[],
+  source: readonly CandleRow[],
+): void {
+  if (times.length !== previous.length) {
+    times.length = 0;
+    for (const row of source) times.push(row[0]);
+    return;
+  }
+  if (source.length === previous.length) {
+    if (times.length > 0 && source.length > 0) {
+      times[times.length - 1] = source[source.length - 1][0];
+    }
+    return;
+  }
+  for (let i = previous.length; i < source.length; i += 1) times.push(source[i][0]);
 }

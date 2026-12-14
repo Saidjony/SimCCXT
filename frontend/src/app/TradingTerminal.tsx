@@ -71,8 +71,9 @@ function BalanceBadge(): JSX.Element {
     };
     void load();
     // The board carries the same number and refreshes on every fill; this is
-    // only the bridge between a fresh page and the first board push.
-    const timer = window.setInterval(load, 5000);
+    // only the bridge between a fresh page and the first board push, so an
+    // idle tab need not poll the API every 5 seconds.
+    const timer = window.setInterval(load, 30_000);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -97,9 +98,15 @@ function BalanceBadge(): JSX.Element {
 export function TradingTerminal(): JSX.Element {
   useSimSocket();
   // Publish this session's visual context (drawings + enabled criteria) so
-  // the read-only diary API can surface them later.
+  // the read-only diary API can surface them later. Previously a 4 s timer
+  // re-sent an unchanged payload forever; now a drawing drag or a checklist
+  // click debounces to one message and idle tabs stay silent.
+  const diaryDrawings = useSim((s) => s.drawings);
+  const diaryDrawingsBySymbol = useSim((s) => s.drawingsBySymbol);
+  const diaryCriteria = useSim((s) => s.chartCriteria);
+  const diarySymbol = useSim((s) => s.symbol);
   useEffect(() => {
-    const push = (): void => {
+    const timer = window.setTimeout(() => {
       const s = getState();
       // Publish every coin's drawings, tagged with its symbol. Otherwise the
       // diary could only ever show the levels of whichever coin happened to
@@ -122,11 +129,9 @@ export function TradingTerminal(): JSX.Element {
         drawings,
         criteria: s.chartCriteria,
       });
-    };
-    push();
-    const id = window.setInterval(push, 4000);
-    return () => window.clearInterval(id);
-  }, []);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [diaryDrawings, diaryDrawingsBySymbol, diaryCriteria, diarySymbol]);
   const error = useSim((s) => s.error);
   const sessionTakenOver = useSim((s) => s.sessionTakenOver);
   const serverNick = useSim((s) => s.serverNick);

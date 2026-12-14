@@ -49,10 +49,75 @@ export function aggregateCandles(base: readonly CandleRow[], timeframe: Timefram
 }
 
 /** Slice base bars to exactly where the replay clock is: `fed` bars visible. */
-export function visibleBase(base: readonly CandleRow[], fed: number): CandleRow[] {
+export function visibleBase(base: readonly CandleRow[], fed: number): readonly CandleRow[] {
   if (fed <= 0) return [];
-  if (fed >= base.length) return base.slice();
+  if (fed >= base.length) return base;
   return base.slice(0, fed);
+}
+
+/**
+ * Is `source` the previous series with only its tail changed/extended?
+ *
+ * The replay only ever replaces the forming last 5m bar or appends new ones.
+ * Checking the first/middle timestamps (and the middle close) rejects a coin
+ * switch or a replay reset — those routinely share the same UTC bar grid on
+ * every symbol, so comparing the window alone is not enough.
+ */
+export function sameSeriesTail(
+  previous: readonly CandleRow[],
+  source: readonly CandleRow[],
+): boolean {
+  if (previous.length === 0 || source.length < previous.length) return false;
+  if (source[0]?.[0] !== previous[0][0]) return false;
+  const last = previous.length - 1;
+  if (source[last]?.[0] !== previous[last][0]) return false;
+  const middle = previous.length >> 1;
+  return source[middle]?.[0] === previous[middle][0]
+    && source[middle]?.[4] === previous[middle][4];
+}
+
+/**
+ * Refresh an aggregated series in place after `sameSeriesTail` passed.
+ *
+ * Only the bucket of the previously-last visible bar can still change, plus
+ * any buckets opened by appended bars. Re-aggregating that suffix is O(one
+ * bucket + delta) instead of O(history) — ~290 bars for 1d, not tens of
+ * thousands on every replay tick.
+ *
+ * Returns the first row index that was replaced, or -1 when the cached rows
+ * do not line up with the new source (caller must aggregate from scratch).
+ */
+export function refreshAggregate(
+  rows: CandleRow[],
+  previous: readonly CandleRow[],
+  source: readonly CandleRow[],
+  timeframe: Timeframe,
+): number {
+  if (timeframe === BASE_TIMEFRAME || rows.length === 0 || previous.length === 0) {
+    return -1;
+  }
+  const step = TIMEFRAME_MS[timeframe];
+  const baseStep = TIMEFRAME_MS[BASE_TIMEFRAME];
+  const lastOldTs = previous[previous.length - 1][0];
+  const bucket = Math.floor(lastOldTs / step) * step;
+  // A bucket holds at most `step / baseStep` base bars; scanning further back
+  // would only be possible across a data gap, where it stops at the boundary.
+  const maxBack = Math.ceil(step / baseStep) + 1;
+  let start = previous.length - 1;
+  const floor = Math.max(0, start - maxBack);
+  while (
+    start > floor
+    && Math.floor(source[start - 1][0] / step) * step === bucket
+  ) {
+    start -= 1;
+  }
+  let rowStart = rows.length;
+  while (rowStart > 0 && rows[rowStart - 1][0] >= bucket) rowStart -= 1;
+  if (rowStart === rows.length) return -1;
+  const suffix = aggregateCandles(source.slice(start), timeframe);
+  rows.length = rowStart;
+  for (const row of suffix) rows.push(row);
+  return rowStart;
 }
 
 /**

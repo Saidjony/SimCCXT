@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import {
   aggregateCandles,
   barsFor,
+  refreshAggregate,
+  sameSeriesTail,
   visibleBase,
 } from "../src/market/aggregate.ts";
 import {
@@ -106,6 +108,63 @@ describe("aggregateCandles", () => {
     // but aggregating the whole day's 1h bars must equal the direct 1d bar.
     const viaHour = aggregateCandles(aggregateCandles(rows, "1h"), "1d");
     assert.deepEqual(viaHour, direct);
+  });
+});
+
+describe("incremental chart aggregation", () => {
+  /** Fresh row values so a mutate-in-place path cannot alias the source. */
+  function clone(rows: readonly CandleRow[]): CandleRow[] {
+    return rows.map((row) => [...row] as CandleRow);
+  }
+
+  it("only treats a changed/appended tail as the same series", () => {
+    const first = bars(0, 24);
+    const tail = clone(first);
+    tail[tail.length - 1][2] += 30;
+    tail[tail.length - 1][4] += 30;
+    assert.equal(sameSeriesTail(first, tail), true);
+
+    const appended = [...tail, ...bars(24 * BASE, 1)];
+    assert.equal(sameSeriesTail(first, appended), true);
+
+    // A coin switch shares the UTC bar grid: same timestamps, different prices.
+    const switched = clone(first).map((row) => {
+      row[4] += 5_000;
+      return row;
+    });
+    assert.equal(sameSeriesTail(first, switched), false);
+    assert.equal(sameSeriesTail(first, first.slice(0, 12)), false);
+    assert.equal(sameSeriesTail([], first), false);
+  });
+
+  it("refreshes the last bucket in place after a forming bar update", () => {
+    const source = bars(0, 24); // two 1h buckets
+    const rows = aggregateCandles(source, "1h");
+    const next = clone(source);
+    next[next.length - 1][2] += 50;
+    next[next.length - 1][4] += 40;
+    next[next.length - 1][5] += 7;
+
+    assert.equal(refreshAggregate(rows, source, next, "1h"), 1);
+    assert.deepEqual(rows, aggregateCandles(next, "1h"));
+  });
+
+  it("appends and finalizes buckets without rebuilding the prefix", () => {
+    const source = bars(0, 12); // one hour
+    const rows = aggregateCandles(source, "1h");
+    const next = [...clone(source), ...bars(12 * BASE, 13)]; // +1h and a bit
+
+    assert.equal(refreshAggregate(rows, source, next, "1h"), 0);
+    assert.deepEqual(rows, aggregateCandles(next, "1h"));
+  });
+
+  it("refuses a source whose cached rows do not line up", () => {
+    // Cached rows cover hour 0, but the previous source ends in hour 1: there
+    // is no matching row to replace, so the caller must aggregate from scratch.
+    const rows = aggregateCandles(bars(0, 12), "1h");
+    const previous = bars(12 * BASE, 12);
+    const next = [...previous, ...bars(24 * BASE, 1)];
+    assert.equal(refreshAggregate(rows, previous, next, "1h"), -1);
   });
 });
 

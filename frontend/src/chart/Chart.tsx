@@ -18,7 +18,7 @@ import type {
   UTCTimestamp,
 } from "lightweight-charts";
 import type { CandleRow } from "../types/protocol";
-import { chartCriteriaKey, getState, store, useSim } from "../state/store";
+import { chartCriteriaKey, flushDrawings, getState, store, useSim } from "../state/store";
 import { sendSim, subscribeSim } from "../websocket/connection";
 import type { Drawing, Tool } from "../state/store";
 import { criterionLabel } from "../trade/criteria";
@@ -1141,6 +1141,7 @@ export function Chart(): JSX.Element {
     syncChartInteractions();
     // A moved barrier re-points the replay clock (drag end only, not per move).
     if (drag && drag.moved) {
+      flushDrawings();
       const d = getState().drawings.find((x) => x.id === drag.id);
       if (d && d.kind === "vline") replayFrom(d.t);
     }

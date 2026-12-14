@@ -828,6 +828,8 @@ struct Engine {
     /// Engine's own job queue, so a loader thread can hand work back.
     jobs: Option<mpsc::Sender<EngineJob>>,
     last_board_push: std::time::Instant,
+    /// A participant's row changed; push as soon as the 1 Hz budget allows.
+    board_pending: bool,
 }
 
 /// A session kept alive after its socket closed, waiting for the tab to
@@ -1177,6 +1179,7 @@ impl Engine {
             allow_net: false,
             jobs: None,
             last_board_push: std::time::Instant::now(),
+            board_pending: false,
         }
     }
 
@@ -1297,7 +1300,19 @@ impl Engine {
     /// forwards such messages to all sockets). Cheap: only participants.
     fn push_board(&mut self) {
         self.last_board_push = std::time::Instant::now();
+        self.board_pending = false;
         let _ = self.out.send(msg(challenge_board_json(&self.sessions)));
+    }
+
+    /// Push a dirty board at most once per `BOARD_PUSH_MS`. A local-engine
+    /// session mirrors its account ~1/s; pushing the whole leaderboard on
+    /// every mirror serialized every participant two/three times a second.
+    fn flush_board_if_due(&mut self) {
+        if self.board_pending
+            && self.last_board_push.elapsed() >= Duration::from_millis(BOARD_PUSH_MS)
+        {
+            self.push_board();
+        }
     }
 
     fn handle_command(&mut self, to: u64, cmd: ClientCmd) {
@@ -1314,6 +1329,10 @@ impl Engine {
         // Set when the shared challenge board changed and must be
         // re-broadcast to everyone after the directed events go out.
         let mut board_push = false;
+        // A local mirror updates ~1/s; throttle it instead of serializing the
+        // leaderboard on every heartbeat. Discrete commands keep the immediate
+        // push (a join/login must be visible at once).
+        let mut defer_board = false;
         match cmd {
             ClientCmd::LocalSync {
                 account,
@@ -1329,6 +1348,18 @@ impl Engine {
                 range,
             } => {
                 let s = self.session(to);
+                // The browser's WASM engine owns this session's clock and
+                // orders. The server's copy must never auto-tick it and emit
+                // account/candle events nobody reads.
+                if !s.ex.is_paused() {
+                    s.ex.pause();
+                }
+                let previous_unrealized = s
+                    .local_account
+                    .as_ref()
+                    .and_then(|account| account["pnl"]["unrealized"].as_f64())
+                    .unwrap_or(0.0);
+                let previous_symbol = s.symbol.clone();
                 s.local_account = Some(account);
                 s.local_engine_id = engine_id.clone();
                 // The chart's trash: delete this coin from the mirror even if
@@ -1379,14 +1410,20 @@ impl Engine {
                     // wrong side at the exit price and paired it with the next
                     // entry. Same key the browser uses (`fillKey`), plus the
                     // engine instance (two page loads may repeat a fill).
-                    let mut known: std::collections::HashSet<String> =
-                        s.local_fills.iter().map(fill_identity).collect();
-                    fills.retain(|fill| {
-                        let key = fill_identity(fill);
-                        !key.is_empty() && known.insert(key)
-                    });
-                    let added = !fills.is_empty();
-                    s.local_fills.append(&mut fills);
+                    //
+                    // The common heartbeat carries no fills at all; building
+                    // the whole known-set for it was pure work.
+                    let mut added = false;
+                    if !fills.is_empty() {
+                        let mut known: std::collections::HashSet<String> =
+                            s.local_fills.iter().map(fill_identity).collect();
+                        fills.retain(|fill| {
+                            let key = fill_identity(fill);
+                            !key.is_empty() && known.insert(key)
+                        });
+                        added = !fills.is_empty();
+                        s.local_fills.append(&mut fills);
+                    }
                     ledger_changed = added;
                 }
                 // Remove what the trash asked for from the ledger that was
@@ -1429,23 +1466,26 @@ impl Engine {
                 // diary then loses "было в ±R" and calls a take-profit exit
                 // "вручную". Entries are immutable (one per entry order), so a
                 // union is always correct.
-                let protections_before = s.local_entry_protections.len();
+                let protections_changed = cleared_rows
+                    || !entry_protections.is_empty()
+                    || !exit_reasons.is_empty();
                 s.local_entry_protections.extend(entry_protections);
                 s.local_exit_reasons.extend(exit_reasons);
-                let protections_changed = cleared_rows
-                    || s.local_entry_protections.len() != protections_before;
                 // The board's "Сделки" column counts distinct orders. A
                 // server-side engine feeds it from `fresh_fill_events`, but in
                 // the local-engine mode the fills only arrive here — without
                 // this the column stayed 0 for the whole round trip even
-                // though the diary and PnL were correct.
-                s.seen_orders = s
-                    .local_fills
-                    .iter()
-                    .filter_map(|fill| fill["orderId"].as_str())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                // though the diary and PnL were correct. The ledger only
+                // changes when a fill arrives, so heartbeats skip the walk.
+                if ledger_changed {
+                    s.seen_orders = s
+                        .local_fills
+                        .iter()
+                        .filter_map(|fill| fill["orderId"].as_str())
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
                 // Realized PnL for the board/diary comes from this same ledger:
                 // the browser account is empty after a reload while the fills
                 // are not, and a challenge that forgot its PnL mid-round read
@@ -1459,6 +1499,7 @@ impl Engine {
                     s.local_realized = realized;
                     s.local_r = r_sum;
                 }
+                let symbol_changed = previous_symbol != symbol;
                 s.symbol = symbol;
                 s.timeframe = timeframe;
                 s.exchange = exchange;
@@ -1467,7 +1508,18 @@ impl Engine {
                     .as_i64()
                     .unwrap_or(s.reveal_start_ms);
                 s.range_end_ms = range["end_ms"].as_i64().unwrap_or(s.range_end_ms);
-                board_push = true;
+                let new_unrealized = s
+                    .local_account
+                    .as_ref()
+                    .and_then(|account| account["pnl"]["unrealized"].as_f64())
+                    .unwrap_or(0.0);
+                // Heartbeats also carry the clock; the leaderboard does not
+                // show it. Only rows the board actually renders mark it dirty.
+                board_push |= ledger_changed
+                    || protections_changed
+                    || symbol_changed
+                    || (new_unrealized - previous_unrealized).abs() > f64::EPSILON;
+                defer_board = true;
             }
             ClientCmd::DiaryMeta {
                 drawings,
@@ -2046,7 +2098,16 @@ impl Engine {
         }
         self.send_all(to, evs);
         if board_push {
-            self.push_board();
+            if defer_board {
+                self.board_pending = true;
+                self.flush_board_if_due();
+            } else {
+                self.push_board();
+            }
+        } else if defer_board {
+            // A heartbeat with no board-visible change still participates in
+            // the 1 Hz budget, so a later fill is not delayed by an idle push.
+            self.flush_board_if_due();
         }
     }
 
@@ -2543,7 +2604,7 @@ impl Engine {
         let mut d = Duration::from_millis(IDLE_POLL_MS);
         let now = std::time::Instant::now();
         for s in self.sessions.values() {
-            if s.symbol.is_empty() || s.ex.is_paused() {
+            if s.symbol.is_empty() || s.ex.is_paused() || s.local_account.is_some() {
                 continue;
             }
             let rem = speed_interval(s.speed).saturating_sub(now.duration_since(s.last_step));
@@ -2560,7 +2621,7 @@ impl Engine {
         let now = std::time::Instant::now();
         let mut emissions: Vec<(u64, Vec<Value>)> = Vec::new();
         for (&id, s) in &mut self.sessions {
-            if s.symbol.is_empty() || s.ex.is_paused() {
+            if s.symbol.is_empty() || s.ex.is_paused() || s.local_account.is_some() {
                 continue;
             }
             if now.duration_since(s.last_step) < speed_interval(s.speed) {
@@ -2586,11 +2647,10 @@ impl Engine {
         }
         // Unrealized PnL moves every tick; a leaderboard at 1 Hz is plenty and
         // avoids serializing every participant's account 100 times a second.
-        if board_dirty
-            && self.last_board_push.elapsed() >= Duration::from_millis(BOARD_PUSH_MS)
-        {
-            self.push_board();
-        }
+        // A dirty board is flushed here even when nothing is playing (a local
+        // session's fill arrives while paused), so no change is ever lost.
+        self.board_pending |= board_dirty;
+        self.flush_board_if_due();
     }
 }
 

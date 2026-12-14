@@ -126,12 +126,45 @@ function loadDrawings(): Record<string, Drawing[]> {
   }
 }
 
-function persistDrawings(all: Record<string, Drawing[]>): void {
+/**
+ * Drawing persistence is debounced: dragging a level fires on every
+ * `pointermove`, and stringifying the whole per-coin stash + a synchronous
+ * localStorage write at ~60 Hz caused visible jank with a few drawings.
+ * The in-memory state still updates per move; a pointer release, tab hide or
+ * blur flushes the latest snapshot.
+ */
+const DRAWINGS_PERSIST_MS = 250;
+let drawingsPersistTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingDrawings: Record<string, Drawing[]> | null = null;
+
+function writeDrawings(all: Record<string, Drawing[]>): void {
   try {
     window.localStorage.setItem(DRAWINGS_KEY, JSON.stringify(all));
   } catch {
     // storage full/unavailable: drawings still work for this page load
   }
+}
+
+/** Write the latest pending drawings immediately (pointerup/pagehide/blur). */
+export function flushDrawings(): void {
+  if (drawingsPersistTimer !== undefined) {
+    clearTimeout(drawingsPersistTimer);
+    drawingsPersistTimer = undefined;
+  }
+  const pending = pendingDrawings;
+  pendingDrawings = null;
+  if (pending) writeDrawings(pending);
+}
+
+function persistDrawings(all: Record<string, Drawing[]>): void {
+  pendingDrawings = all;
+  if (drawingsPersistTimer !== undefined) return;
+  drawingsPersistTimer = setTimeout(flushDrawings, DRAWINGS_PERSIST_MS);
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", flushDrawings);
+  window.addEventListener("blur", flushDrawings);
 }
 
 /** Selected color for new level/geometry drawings (see chart/palette.ts). */
@@ -840,7 +873,9 @@ export const store = {
     fills: FillLine[] = [],
   ): void {
     const selectedExchange = EXCHANGE_IDS.includes(exchange) ? exchange : state.exchange;
-    const mergedFills = mergeFills(state.fills, fills);
+    // A fresh snapshot normally carries no fills (only a reconnect/first load
+    // does). Do not rebuild and sort the whole history for an empty delta.
+    const mergedFills = fills.length > 0 ? mergeFills(state.fills, fills) : state.fills;
     // The active series is authoritative for the coin's venue: after an
     // explicit venue switch (or a restored session) the watchlist row follows
     // the data that was actually loaded, so a later click loads the same file.
@@ -904,9 +939,10 @@ export const store = {
         candlesChanged = true;
       }
     }
-    const mergedFills = mergeFills(state.fills, fills);
-    const fillsChanged = mergedFills.length !== state.fills.length
-      || mergedFills.some((fill, index) => fillKey(fill) !== fillKey(state.fills[index]));
+    const mergedFills = fills.length > 0 ? mergeFills(state.fills, fills) : state.fills;
+    const fillsChanged = mergedFills !== state.fills
+      && (mergedFills.length !== state.fills.length
+        || mergedFills.some((fill, index) => fillKey(fill) !== fillKey(state.fills[index])));
     set({
       candles,
       candlesVersion: candlesChanged ? state.candlesVersion + 1 : state.candlesVersion,
