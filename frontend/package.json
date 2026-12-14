@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "description": "Minimal TypeScript + React terminal for the simccxt Rust trading simulator",
   "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
     "dev": "npm run build:wasm && vite",
     "build:wasm": "node scripts/build-wasm.mjs",
@@ -13,7 +16,7 @@
     "test": "node --test test/"
   },
   "dependencies": {
-    "@tradingview/lwc-plugin-vertical-line": "1.0.0",
+    "@tradingview/lwc-plugin-vertical-line": "1.0.1",
     "@tradingview/lwc-toolkit": "1.1.0",
     "fancy-canvas": "2.1.0",
     "lightweight-charts": "5.4.0",
@@ -24,11 +27,8 @@
     "@types/node": "^26.6.12",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",
-    "@vitejs/plugin-react": "4.3.4",
+    "@vitejs/plugin-react": "6.3.1",
     "typescript": "7.0.2",
-    "vite": "^6.4.3"
-  },
-  "allowScripts": {
-    "esbuild@0.25.12": true
+    "vite": "^8.4.3"
   }
 }

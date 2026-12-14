@@ -60,8 +60,8 @@ diary API. (The server also opens `port + 1` as a local-only alias for the
 vite dev flow; the built terminal never uses it.)
 
 Needs Rust (a `rustup` toolchain — the wasm target is installed on demand) and
-Node 22.6+ (the tests strip TypeScript types with `node --test`; a current LTS
-is recommended).
+Node 22.12+ (Vite 8 requires it; the tests strip TypeScript types with
+`node --test`; a current LTS is recommended).
 
 ```bash
 cargo build --release -p simccxt-server
