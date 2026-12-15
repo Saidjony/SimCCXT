@@ -132,6 +132,30 @@ fn level_price(value: &Value) -> Result<f64, NotesError> {
     Ok(price)
 }
 
+/// Optional chart anchor price (older notes had no position).
+fn optional_price(value: Option<&Value>) -> Result<Option<f64>, NotesError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => level_price(value).map(Some),
+    }
+}
+
+/// Optional chart anchor time (bar timestamp in milliseconds).
+fn optional_time(value: Option<&Value>) -> Result<Option<u64>, NotesError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let time = value
+                .as_u64()
+                .ok_or_else(|| NotesError::rejected("некорректное время заметки"))?;
+            if time == 0 || time > 1_000_000_000_000_000 {
+                return Err(NotesError::rejected("некорректное время заметки"));
+            }
+            Ok(Some(time))
+        }
+    }
+}
+
 fn valid_nick(nick: &str) -> bool {
     !nick.trim().is_empty() && text_len(nick) <= MAX_NICK_CHARS && !has_control(nick)
 }
@@ -219,9 +243,11 @@ impl DiaryNotes {
             "add_note" => {
                 let key = trade_key(body.get("trade_key").unwrap_or(&Value::Null))?;
                 let text = note_text(body.get("text").unwrap_or(&Value::Null))?;
+                let price = optional_price(body.get("price"))?;
+                let time_ms = optional_time(body.get("time_ms"))?;
                 self.ensure_room(nick, &key)?;
                 let id = self.next_id();
-                self.items.push(json!({
+                let mut item = json!({
                     "id": id,
                     "nick": nick,
                     "kind": "note",
@@ -229,7 +255,44 @@ impl DiaryNotes {
                     "text": text,
                     "author": clean_author(body.get("author").unwrap_or(&Value::Null)),
                     "created_ms": now_ms(),
-                }));
+                });
+                if let Some(price) = price {
+                    item["price"] = json!(price);
+                }
+                if let Some(time_ms) = time_ms {
+                    item["time_ms"] = json!(time_ms);
+                }
+                self.items.push(item);
+            }
+            "move" => {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return Err(NotesError::rejected("не указана заметка"));
+                }
+                let price = level_price(body.get("price").unwrap_or(&Value::Null))?;
+                let time_ms = optional_time(body.get("time_ms"))?;
+                let found = self.items.iter().position(|item| {
+                    item.get("id").and_then(Value::as_str) == Some(id)
+                        && item.get("nick").and_then(Value::as_str) == Some(nick)
+                });
+                let Some(at) = found else {
+                    return Err(NotesError::rejected("заметка не найдена"));
+                };
+                let kind = self.items[at]
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(object) = self.items[at].as_object_mut() {
+                    object.insert("price".to_string(), json!(price));
+                    // A level only moves vertically; a floating note also
+                    // remembers the bar it was dragged to.
+                    if kind == "note" {
+                        if let Some(time_ms) = time_ms {
+                            object.insert("time_ms".to_string(), json!(time_ms));
+                        }
+                    }
+                }
             }
             "add_level" => {
                 let key = trade_key(body.get("trade_key").unwrap_or(&Value::Null))?;
@@ -403,6 +466,72 @@ mod tests {
         assert!(store
             .apply("Бык", &note("BTC|1-2|100|200", "лишняя"))
             .is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn notes_and_levels_can_be_moved_after_placement() {
+        let (mut store, path) = temp_store();
+        let items = store
+            .apply(
+                "Бык",
+                &json!({
+                    "action":"add_note",
+                    "trade_key":"BTC|1-2|100|200",
+                    "text":"плавающий текст",
+                    "price":64123.5,
+                    "time_ms":1_700_000_000_000u64,
+                    "author":"Аня"
+                }),
+            )
+            .unwrap();
+        assert_eq!(items[0]["price"], 64123.5);
+        assert_eq!(items[0]["time_ms"], 1_700_000_000_000u64);
+        let note_id = items[0]["id"].as_str().unwrap().to_string();
+
+        let moved = store
+            .apply(
+                "Бык",
+                &json!({
+                    "action":"move",
+                    "id":note_id,
+                    "price":64200.25,
+                    "time_ms":1_700_000_300_000u64
+                }),
+            )
+            .unwrap();
+        assert_eq!(moved[0]["price"], 64200.25);
+        assert_eq!(moved[0]["time_ms"], 1_700_000_300_000u64);
+
+        let with_level = store
+            .apply(
+                "Бык",
+                &json!({"action":"add_level","trade_key":"BTC|1-2|100|200","price":64000,"label":"уровень"}),
+            )
+            .unwrap();
+        let level_id = with_level[1]["id"].as_str().unwrap().to_string();
+        let moved_level = store
+            .apply("Бык", &json!({"action":"move","id":level_id,"price":64050.75}))
+            .unwrap();
+        assert_eq!(moved_level[1]["price"], 64050.75);
+
+        // Another owner cannot touch this diary's annotations.
+        assert!(store
+            .apply("Медведь", &json!({"action":"move","id":note_id,"price":1.0}))
+            .is_err());
+        // Invalid positions are rejected without changing the journal.
+        assert!(store
+            .apply("Бык", &json!({"action":"move","id":note_id,"price":0}))
+            .is_err());
+        assert!(store
+            .apply("Бык", &json!({"action":"move","id":note_id,"price":64100,"time_ms":-1}))
+            .is_err());
+
+        let reloaded = DiaryNotes::load(path.clone());
+        let kept = reloaded.list("Бык");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["price"], 64200.25);
+        assert_eq!(kept[1]["price"], 64050.75);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

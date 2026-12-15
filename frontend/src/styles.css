@@ -699,6 +699,17 @@ td, th { padding: 3px 4px; }
 .diary-annot-text::placeholder { color: #566070; }
 .diary-annot-form .btn { align-self: flex-end; }
 .diary-annot-err { color: #e0af68; font-size: 11px; line-height: 1.35; }
+/* Armed text/level tool: a non-layout hint over the chart + a crosshair. */
+.diary-annot-hint {
+  position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+  z-index: 7; max-width: calc(100% - 150px); pointer-events: none;
+  padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(11, 14, 19, 0.88); color: var(--text);
+  font-size: 11px; line-height: 1.3; text-align: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+.diary-chart-wrap.placing .diary-chart,
+.diary-chart-wrap.placing .diary-chart canvas { cursor: crosshair !important; }
 .diary-table td.exit-kind { position: relative; }
 .diary-table td.exit-kind.annotated::after {
   content: "✎"; position: absolute; right: 2px; top: 50%;

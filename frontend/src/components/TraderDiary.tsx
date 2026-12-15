@@ -51,7 +51,7 @@ import {
   tradeRef,
 } from "../trade/diary";
 import { isInAppDiary } from "../app/route";
-import { drawingPadding, priceAxisFormat } from "../chart/overlays";
+import { drawingPadding, invertTime, priceAxisFormat, snapTime } from "../chart/overlays";
 import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
 import { DrawingEngine } from "../chart/primitives/engine";
 import { getState, type Drawing } from "../state/store";
@@ -59,11 +59,13 @@ import {
   ANNOTATION_MAX_LABEL,
   ANNOTATION_MAX_TEXT,
   annotationDrawings,
+  annotationFromDrawingId,
   annotationsForTrade,
   browserStorage,
   groupAnnotations,
   loadCachedAnnotations,
   mergeAnnotations,
+  moveAnnotationLocally,
   parseAnnotationsResponse,
   saveCachedAnnotations,
 } from "../trade/diaryNotes";
@@ -169,9 +171,10 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const nickRef = useRef(nick);
   nickRef.current = nick;
   const tempSeqRef = useRef(0);
+  const moveSeqRef = useRef(new Map<string, number>());
   const [annotOpen, setAnnotOpen] = useState(false);
+  const [annotTool, setAnnotTool] = useState<"none" | "note" | "level">("none");
   const [noteDraft, setNoteDraft] = useState("");
-  const [levelPriceDraft, setLevelPriceDraft] = useState("");
   const [levelLabelDraft, setLevelLabelDraft] = useState("");
   const [annotBusy, setAnnotBusy] = useState(false);
   const [annotError, setAnnotError] = useState("");
@@ -240,6 +243,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     annotationsRef.current = cached;
     setAnnotations(cached);
     setAnnotOpen(false);
+    setAnnotTool("none");
     setAnnotError("");
     const url = `${apiUrl()}/api/diary/${encodeURIComponent(nick)}/annotations`;
     const sync = async (): Promise<void> => {
@@ -250,9 +254,39 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
         if (!alive) return;
         const pendingNow = annotationsRef.current.filter((item) => item.pending);
         commitAnnotations(mergeAnnotations(serverItems, pendingNow));
-        // Retry additions made while offline, oldest first. A rejected item
-        // stays visible with its local marker instead of silently vanishing.
-        for (const item of pendingNow) {
+        // Retry unsent positions first (the server must know the item before
+        // moving it), then additions made while offline, oldest first. A
+        // rejected item stays visible with its local marker.
+        const pendingMoves = pendingNow.filter(
+          (item) => item.pendingAction === "move" && serverItems.some((s) => s.id === item.id),
+        );
+        for (const item of pendingMoves) {
+          if (!alive) return;
+          const result = await postAnnotation({
+            action: "move",
+            id: item.id,
+            price: item.price,
+            ...(item.kind === "note" && item.time_ms !== undefined
+              ? { time_ms: item.time_ms }
+              : {}),
+          });
+          if (!alive) return;
+          if (result.ok) {
+            const rest = annotationsRef.current.filter(
+              (entry) => entry.pending && entry.id !== item.id,
+            );
+            commitAnnotations(mergeAnnotations(result.items, rest));
+          } else if (result.status >= 400 && result.status < 500) {
+            const rest = annotationsRef.current.filter(
+              (entry) => entry.id !== item.id,
+            );
+            commitAnnotations(mergeAnnotations(serverItems, rest));
+          }
+        }
+        const pendingAdds = pendingNow.filter(
+          (item) => item.pendingAction !== "move",
+        );
+        for (const item of pendingAdds) {
           if (!alive) return;
           if (item.kind === "note") {
             const result = await postAnnotation({
@@ -260,6 +294,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
               trade_key: item.trade_key,
               text: item.text,
               author: item.author,
+              ...(item.price !== undefined ? { price: item.price } : {}),
+              ...(item.time_ms !== undefined ? { time_ms: item.time_ms } : {}),
             });
             if (!alive) return;
             if (result.ok) {
@@ -373,8 +409,23 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   // (or the coin) closes it instead of silently retargeting the form.
   useEffect(() => {
     setAnnotOpen(false);
+    setAnnotTool("none");
     setAnnotError("");
+    setNoteDraft("");
+    setLevelLabelDraft("");
   }, [selectedRef, activeSymbol]);
+
+  // Escape cancels an armed drawing tool without touching the chart/notes.
+  useEffect(() => {
+    if (annotTool === "none") return;
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape") return;
+      setAnnotTool("none");
+      setAnnotError("");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [annotTool]);
 
   /** Levels close enough to the clicked trade to explain it. */
   const nearbyLevels = useMemo(() => {
@@ -613,24 +664,45 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     };
   }, [diary, activeSymbol, windows, overview]);
 
-  const addNote = async (): Promise<void> => {
+  /** Arm a chart tool; the next click places the note/level at that point. */
+  const armAnnotationTool = (tool: "note" | "level"): void => {
+    if (annotBusy) return;
+    setAnnotError("");
+    setAnnotTool(tool);
+    setAnnotOpen(false);
+  };
+
+  const addNote = async (point: { time_ms: number; price: number }): Promise<void> => {
     const trade = selectedTrade;
     if (!trade || annotBusy) return;
     const text = noteDraft.trim();
     if (text === "") return;
     if (text.length > ANNOTATION_MAX_TEXT) {
       setAnnotError(`Текст длиннее ${ANNOTATION_MAX_TEXT} символов`);
+      setAnnotOpen(true);
       return;
     }
+    if (!Number.isFinite(point.price) || point.price <= 0 || point.price > 1e15) {
+      setAnnotError("Не удалось определить цену точки на графике");
+      setAnnotOpen(true);
+      return;
+    }
+    const time_ms =
+      Number.isFinite(point.time_ms) && point.time_ms > 0
+        ? Math.round(point.time_ms)
+        : undefined;
     const author = currentAuthor();
     const temp: DiaryAnnotation = {
       id: nextTempId(),
       kind: "note",
       trade_key: tradeRef(trade),
       text,
+      price: point.price,
+      ...(time_ms !== undefined ? { time_ms } : {}),
       author,
       created_ms: Date.now(),
       pending: true,
+      pendingAction: "add",
     };
     commitAnnotations([...annotationsRef.current, temp]);
     setNoteDraft("");
@@ -641,6 +713,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
       trade_key: temp.trade_key,
       text,
       author,
+      price: point.price,
+      ...(time_ms !== undefined ? { time_ms } : {}),
     });
     if (result.ok) {
       const rest = annotationsRef.current.filter(
@@ -650,26 +724,29 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     } else if (result.status >= 400 && result.status < 500) {
       commitAnnotations(annotationsRef.current.filter((item) => item.id !== temp.id));
       setAnnotError(result.error);
+      setAnnotOpen(true);
     } else {
-      setAnnotError("Сервер недоступен — запись сохранена локально");
+      setAnnotError("Сервер недоступен — текст сохранён локально");
+      setAnnotOpen(true);
     }
     setAnnotBusy(false);
   };
 
-  const addLevel = async (): Promise<void> => {
+  const addLevel = async (point: { time_ms: number; price: number }): Promise<void> => {
     const trade = selectedTrade;
     if (!trade || annotBusy) return;
-    const rawPrice = levelPriceDraft.trim().replace(",", ".");
-    const price = Number(rawPrice);
-    if (rawPrice === "" || !Number.isFinite(price) || price <= 0 || price > 1e15) {
-      setAnnotError("Укажите корректную цену уровня");
-      return;
-    }
     const label = levelLabelDraft.trim();
     if (label.length > ANNOTATION_MAX_LABEL) {
       setAnnotError(`Подпись длиннее ${ANNOTATION_MAX_LABEL} символов`);
+      setAnnotOpen(true);
       return;
     }
+    if (!Number.isFinite(point.price) || point.price <= 0 || point.price > 1e15) {
+      setAnnotError("Не удалось определить цену точки на графике");
+      setAnnotOpen(true);
+      return;
+    }
+    const price = point.price;
     const author = currentAuthor();
     const temp: DiaryAnnotation = {
       id: nextTempId(),
@@ -680,9 +757,9 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
       author,
       created_ms: Date.now(),
       pending: true,
+      pendingAction: "add",
     };
     commitAnnotations([...annotationsRef.current, temp]);
-    setLevelPriceDraft("");
     setLevelLabelDraft("");
     setAnnotError("");
     setAnnotBusy(true);
@@ -701,15 +778,87 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     } else if (result.status >= 400 && result.status < 500) {
       commitAnnotations(annotationsRef.current.filter((item) => item.id !== temp.id));
       setAnnotError(result.error);
+      setAnnotOpen(true);
     } else {
       setAnnotError("Сервер недоступен — уровень сохранён локально");
+      setAnnotOpen(true);
     }
     setAnnotBusy(false);
+  };
+
+  /** A chart click while a tool is armed: create the annotation at that spot. */
+  const placeAnnotation = (point: { time_ms: number; price: number }): void => {
+    const tool = annotTool;
+    setAnnotTool("none");
+    if (tool === "note") void addNote(point);
+    else if (tool === "level") void addLevel(point);
+  };
+
+  /**
+   * Chart drag finished. Update the local copy immediately (so an offline own
+   * diary keeps the new position), then push the move to the shared journal.
+   */
+  const moveAnnotation = (
+    drawingId: string,
+    position: { price: number; time_ms?: number },
+  ): void => {
+    const ref = annotationFromDrawingId(drawingId);
+    if (!ref) return;
+    if (!Number.isFinite(position.price) || position.price <= 0 || position.price > 1e15) {
+      return;
+    }
+    const time_ms =
+      ref.kind === "note" &&
+      position.time_ms !== undefined &&
+      Number.isFinite(position.time_ms) &&
+      position.time_ms > 0
+        ? Math.round(position.time_ms)
+        : undefined;
+    const seq = (moveSeqRef.current.get(ref.id) ?? 0) + 1;
+    moveSeqRef.current.set(ref.id, seq);
+    commitAnnotations(
+      moveAnnotationLocally(annotationsRef.current, ref.id, {
+        price: position.price,
+        ...(time_ms !== undefined ? { time_ms } : {}),
+      }),
+    );
+    const moved = annotationsRef.current.find((item) => item.id === ref.id);
+    // Still an unsent new annotation: the add request will carry this position.
+    if (moved?.pending && moved.pendingAction === "add") return;
+    setAnnotError("");
+    void (async () => {
+      const result = await postAnnotation({
+        action: "move",
+        id: ref.id,
+        price: position.price,
+        ...(time_ms !== undefined ? { time_ms } : {}),
+      });
+      if (moveSeqRef.current.get(ref.id) !== seq) return; // a newer drag won
+      if (result.ok) {
+        const rest = annotationsRef.current.filter(
+          (entry) => entry.pending && entry.id !== ref.id,
+        );
+        commitAnnotations(mergeAnnotations(result.items, rest));
+      } else if (result.status >= 400 && result.status < 500) {
+        const rest = annotationsRef.current.map((entry) =>
+          entry.id === ref.id
+            ? { ...entry, pending: undefined, pendingAction: undefined }
+            : entry,
+        );
+        commitAnnotations(rest);
+        setAnnotError(result.error);
+        setAnnotOpen(true);
+      } else {
+        setAnnotError("Сервер недоступен — положение сохранено локально");
+        setAnnotOpen(true);
+      }
+    })();
   };
 
   const removeAnnotation = async (item: DiaryAnnotation): Promise<void> => {
     if (annotBusy) return;
     setAnnotError("");
+    moveSeqRef.current.set(item.id, (moveSeqRef.current.get(item.id) ?? 0) + 1);
     if (item.pending) {
       commitAnnotations(annotationsRef.current.filter((entry) => entry.id !== item.id));
       return;
@@ -893,6 +1042,16 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                 : candleError || offscreenNote
             }
             selectedRef={selectedRef}
+            annotationTool={annotTool}
+            toolHint={
+              annotTool === "note"
+                ? "Кликните по графику — текст появится здесь, потом его можно перетащить"
+                : annotTool === "level"
+                  ? "Кликните по графику — уровень появится здесь, потом тяните его вверх/вниз"
+                  : ""
+            }
+            onPlaceAnnotation={placeAnnotation}
+            onMoveAnnotation={moveAnnotation}
             overlay={
               selectedTrade ? (
                 <div className="diary-annot">
@@ -902,6 +1061,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                     aria-expanded={annotOpen}
                     title="Заметка или уровень к выбранной сделке"
                     onClick={() => {
+                      setAnnotTool("none");
                       setAnnotOpen((value) => !value);
                       setAnnotError("");
                     }}
@@ -965,7 +1125,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                         className="diary-annot-form"
                         onSubmit={(event) => {
                           event.preventDefault();
-                          void addNote();
+                          armAnnotationTool("note");
                         }}
                       >
                         <textarea
@@ -979,30 +1139,24 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                         <button
                           type="submit"
                           className="btn btn-sm b-acc"
+                          title="Закрыть карточку и кликнуть по графику в нужном месте"
                           disabled={annotBusy || noteDraft.trim() === ""}
                         >
-                          Добавить текст
+                          Поставить текст на графике
                         </button>
                       </form>
                       <form
                         className="diary-annot-form"
                         onSubmit={(event) => {
                           event.preventDefault();
-                          void addLevel();
+                          armAnnotationTool("level");
                         }}
                       >
                         <div className="diary-annot-row">
                           <input
                             type="text"
-                            inputMode="decimal"
-                            placeholder={`цена, напр. ${fmtPrice(selectedTrade.entry_price)}`}
-                            value={levelPriceDraft}
-                            onChange={(event) => setLevelPriceDraft(event.target.value)}
-                          />
-                          <input
-                            type="text"
                             maxLength={ANNOTATION_MAX_LABEL}
-                            placeholder="подпись"
+                            placeholder="подпись уровня (необязательно)"
                             value={levelLabelDraft}
                             onChange={(event) => setLevelLabelDraft(event.target.value)}
                           />
@@ -1010,9 +1164,10 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
                         <button
                           type="submit"
                           className="btn btn-sm b-dim"
-                          disabled={annotBusy || levelPriceDraft.trim() === ""}
+                          title="Закрыть карточку и кликнуть по графику — потом тяните линию вверх/вниз"
+                          disabled={annotBusy}
                         >
-                          Добавить уровень
+                          Нарисовать уровень
                         </button>
                       </form>
                       {annotError && <div className="diary-annot-err">{annotError}</div>}
@@ -1224,6 +1379,10 @@ function DiaryChart({
   overview,
   note,
   selectedRef,
+  annotationTool,
+  toolHint,
+  onPlaceAnnotation,
+  onMoveAnnotation,
   overlay,
 }: {
   trades: DiaryTrade[];
@@ -1236,6 +1395,13 @@ function DiaryChart({
   overview: boolean;
   note: string;
   selectedRef: string;
+  annotationTool: "none" | "note" | "level";
+  toolHint: string;
+  onPlaceAnnotation: (point: { time_ms: number; price: number }) => void;
+  onMoveAnnotation: (
+    drawingId: string,
+    position: { price: number; time_ms?: number },
+  ) => void;
   /** Annotation card of the selected trade (absolute, never layout-affecting). */
   overlay?: ReactNode;
 }): JSX.Element {
@@ -1247,6 +1413,24 @@ function DiaryChart({
   const nearPricesRef = useRef<number[]>([]);
   /** Markers are a plugin in v5: created once, fed on every diary change. */
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const drawingsRef = useRef<Drawing[]>(drawings);
+  drawingsRef.current = drawings;
+  const toolRef = useRef(annotationTool);
+  toolRef.current = annotationTool;
+  const placeRef = useRef(onPlaceAnnotation);
+  placeRef.current = onPlaceAnnotation;
+  const moveRef = useRef(onMoveAnnotation);
+  moveRef.current = onMoveAnnotation;
+  const downRef = useRef<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{
+    id: string;
+    orig: Drawing;
+    offT: number;
+    offP: number;
+    moved: boolean;
+    preview: Drawing;
+  } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -1293,6 +1477,7 @@ function DiaryChart({
       times: () => candleTimesRef.current,
       positionSizeUsdt: 0,
       symbol,
+      trackHover: true,
     });
     const observer = new ResizeObserver(() => {
       chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
@@ -1300,6 +1485,8 @@ function DiaryChart({
     observer.observe(el);
     return () => {
       observer.disconnect();
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
       engineRef.current?.destroy();
       engineRef.current = null;
       chart.remove();
@@ -1310,14 +1497,28 @@ function DiaryChart({
     };
   }, []);
 
-  // Bars + levels + the selected trade's box + markers.
+  // While a tool is armed, placement wins over selecting/dragging drawings.
+  useEffect(() => {
+    engineRef.current?.setArmed(annotationTool !== "none");
+    if (annotationTool === "none") downRef.current = null;
+  }, [annotationTool]);
+
+  // Keep the selected trade's levels in the autoscale band without re-feeding
+  // the bars (which would reset pan/zoom on every note drag).
+  useEffect(() => {
+    nearPricesRef.current = nearPrices;
+    chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
+  }, [nearPrices]);
+
+  // Bars + the selected trade's box + markers. Drawing changes deliberately do
+  // not re-run this: notes/levels are synced separately below, so dragging one
+  // never resets the chart's visible time range.
   useEffect(() => {
     const chart = chartRef.current;
     const series = seriesRef.current;
     if (!chart || !series) return;
     const times = candles.map((c) => c[0]);
     candleTimesRef.current = times;
-    nearPricesRef.current = nearPrices;
     series.setData(
       candles.map((c) => ({
         time: Math.floor(c[0] / 1000) as UTCTimestamp,
@@ -1327,10 +1528,7 @@ function DiaryChart({
         close: c[4],
       })),
     );
-    // Levels use the same price/time mapping as the bars, so the series data
-    // (and therefore the coordinate space) must be in place before syncing.
     engineRef.current?.setContext({ positionSizeUsdt: 0, symbol });
-    engineRef.current?.sync(times.length > 0 ? drawings : [], null);
     // Tick size follows the price magnitude, so a 0.09 pair is not rounded to
     // whole cents on the review chart either.
     const lastCandle = candles[candles.length - 1];
@@ -1410,10 +1608,182 @@ function DiaryChart({
     }
 
     // A selected row zooms to that trade (set above, before the markers).
-  }, [candles, trades, positions, symbol, selectedRef, drawings, nearPrices, overview]);
+  }, [candles, trades, positions, symbol, selectedRef, overview]);
+
+  // Drawing primitives (published levels + annotations) follow their own
+  // effect: a drag must not re-run the bar/range effect above.
+  useEffect(() => {
+    engineRef.current?.sync(
+      candleTimesRef.current.length > 0 ? drawings : [],
+      null,
+    );
+  }, [drawings, candles]);
+
+  /** Client pixels -> bar time + price, using the chart's own mapping. */
+  function pointFromClient(
+    clientX: number,
+    clientY: number,
+  ): { t: number; p: number } | null {
+    const host = hostRef.current;
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    if (!host || !chart || !series) return null;
+    const rect = host.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (y < 0 || y >= chart.paneSize(0).height) return null;
+    const times = candleTimesRef.current;
+    if (times.length === 0) return null;
+    const scale = chart.timeScale();
+    const t = invertTime(x, times, (ms) => {
+      const coord = scale.timeToCoordinate(
+        Math.floor(ms / 1000) as UTCTimestamp,
+      );
+      return typeof coord === "number" ? coord : null;
+    });
+    const p = series.coordinateToPrice(y);
+    if (t === null || typeof p !== "number" || !Number.isFinite(p) || p <= 0) {
+      return null;
+    }
+    return { t, p };
+  }
+
+  function startAnnotationDrag(
+    drawing: Drawing,
+    clientX: number,
+    clientY: number,
+  ): void {
+    const chart = chartRef.current;
+    const start = pointFromClient(clientX, clientY);
+    if (!chart || !start) return;
+    if (drawing.kind !== "ray" && drawing.kind !== "note") return;
+    chart.applyOptions({ handleScroll: false, handleScale: false });
+    engineRef.current?.sync(drawingsRef.current, drawing.id);
+    dragRef.current = {
+      id: drawing.id,
+      orig: drawing,
+      offT: drawing.t0 - start.t,
+      offP: drawing.price - start.p,
+      moved: false,
+      preview: drawing,
+    };
+    const onMove = (event: PointerEvent): void => {
+      if (event.buttons === 0) {
+        endAnnotationDrag();
+        return;
+      }
+      moveAnnotationDrag(event.clientX, event.clientY);
+    };
+    const onUp = (): void => endAnnotationDrag();
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp, { once: true });
+    window.addEventListener("pointercancel", onUp, { once: true });
+    window.addEventListener("blur", onUp);
+    dragCleanupRef.current = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+    };
+  }
+
+  function moveAnnotationDrag(clientX: number, clientY: number): void {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const point = pointFromClient(clientX, clientY);
+    if (!point) return;
+    const orig = drag.orig;
+    let preview: Drawing;
+    if (orig.kind === "ray") {
+      // A level only moves up/down: its anchor bar stays where it was drawn.
+      const price = point.p + drag.offP;
+      if (!Number.isFinite(price) || price <= 0) return;
+      preview = { ...orig, price };
+    } else if (orig.kind === "note") {
+      // Text floats freely: both the bar and the price follow the cursor.
+      const price = point.p + drag.offP;
+      if (!Number.isFinite(price) || price <= 0) return;
+      preview = {
+        ...orig,
+        t0: snapTime(candleTimesRef.current, point.t + drag.offT),
+        price,
+      };
+    } else {
+      return;
+    }
+    drag.moved = true;
+    drag.preview = preview;
+    const next = drawingsRef.current.map((item) =>
+      item.id === orig.id ? preview : item,
+    );
+    engineRef.current?.sync(next, orig.id);
+  }
+
+  function endAnnotationDrag(): void {
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = null;
+    chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
+    downRef.current = null;
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (!drag) return;
+    if (!drag.moved) {
+      engineRef.current?.sync(drawingsRef.current, drag.id);
+      return;
+    }
+    const preview = drag.preview;
+    if (preview.kind === "ray") {
+      moveRef.current(drag.id, { price: preview.price });
+    } else if (preview.kind === "note") {
+      moveRef.current(drag.id, {
+        price: preview.price,
+        time_ms: preview.t0,
+      });
+    }
+  }
 
   return (
-    <div className={"diary-chart-wrap" + (overview ? " overview" : "")}>
+    <div
+      className={
+        "diary-chart-wrap" +
+        (overview ? " overview" : "") +
+        (annotationTool !== "none" ? " placing" : "")
+      }
+      onMouseDown={(event) => {
+        if (event.button !== 0) return;
+        if ((event.target as HTMLElement).closest(".diary-annot")) {
+          downRef.current = null;
+          return;
+        }
+        downRef.current = { x: event.clientX, y: event.clientY };
+        if (toolRef.current !== "none") return;
+        const id = engineRef.current?.hoveredId() ?? null;
+        if (!id || !annotationFromDrawingId(id)) return;
+        const drawing = drawingsRef.current.find((item) => item.id === id);
+        if (!drawing) return;
+        event.preventDefault();
+        startAnnotationDrag(drawing, event.clientX, event.clientY);
+      }}
+      onMouseMove={(event) => {
+        if (dragRef.current && (event.buttons & 1) === 0) endAnnotationDrag();
+      }}
+      onMouseUp={(event) => {
+        const down = downRef.current;
+        downRef.current = null;
+        if ((event.target as HTMLElement).closest(".diary-annot")) return;
+        if (toolRef.current === "none" || !down) return;
+        if (event.button !== 0) return;
+        if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) {
+          return; // a pan/drag, not a placement click
+        }
+        const point = pointFromClient(event.clientX, event.clientY);
+        if (!point) return;
+        placeRef.current({
+          time_ms: snapTime(candleTimesRef.current, point.t),
+          price: point.p,
+        });
+      }}
+    >
       <div
         className={"diary-chart" + (overview ? " diary-chart-overview" : "")}
         ref={hostRef}
@@ -1423,6 +1793,7 @@ function DiaryChart({
       ) : note ? (
         <div className="diary-note warn">{note}</div>
       ) : null}
+      {toolHint && <div className="diary-annot-hint">{toolHint}</div>}
       {overlay}
     </div>
   );

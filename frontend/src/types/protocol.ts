@@ -207,8 +207,11 @@ export interface DiaryAnnotation {
   trade_key: string;
   /** `kind === "note"`: the text itself (server caps it at 500 chars). */
   text?: string;
-  /** `kind === "level"`: the price and an optional short label. */
+  /** Chart anchor price. Required for levels, optional (older) for notes. */
   price?: number;
+  /** `kind === "note"`: bar timestamp the floating text is attached to. */
+  time_ms?: number;
+  /** `kind === "level"`: an optional short label. */
   label?: string;
   author: string;
   created_ms: number;
@@ -217,6 +220,11 @@ export interface DiaryAnnotation {
    * be pushed to the server when it is reachable. Never sent by the server.
    */
   pending?: boolean;
+  /**
+   * Client-only pending mutation: a new unsent annotation (`add`, default) or
+   * a moved one (`move`) whose new position has not reached the server yet.
+   */
+  pendingAction?: "add" | "move";
 }
 
 /** Reply of `GET|POST /api/diary/:nick/annotations`. */

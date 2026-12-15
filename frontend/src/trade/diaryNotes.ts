@@ -46,12 +46,24 @@ function parseOne(raw: unknown, allowPending: boolean): DiaryAnnotation | null {
     typeof source.created_ms === "number" && Number.isFinite(source.created_ms)
       ? source.created_ms
       : 0;
-  const pending =
-    allowPending && source.pending === true ? { pending: true as const } : {};
+  const pending: Pick<DiaryAnnotation, "pending" | "pendingAction"> =
+    allowPending && source.pending === true
+      ? {
+          pending: true,
+          pendingAction: source.pendingAction === "move" ? "move" : "add",
+        }
+      : {};
+  const time =
+    typeof source.time_ms === "number" &&
+    Number.isFinite(source.time_ms) &&
+    source.time_ms > 0
+      ? { time_ms: source.time_ms }
+      : {};
   if (source.kind === "note") {
     if (typeof source.text !== "string") return null;
     const text = source.text.trim();
     if (text === "" || text.length > ANNOTATION_MAX_TEXT) return null;
+    const price = finitePositive(source.price) ? { price: source.price } : {};
     return {
       id: source.id,
       kind: "note",
@@ -59,6 +71,8 @@ function parseOne(raw: unknown, allowPending: boolean): DiaryAnnotation | null {
       text,
       author,
       created_ms: created,
+      ...price,
+      ...time,
       ...pending,
     };
   }
@@ -131,19 +145,86 @@ export function mergeAnnotations(
   server: readonly DiaryAnnotation[],
   local: readonly DiaryAnnotation[],
 ): DiaryAnnotation[] {
-  const seen = new Set(server.map((item) => item.id));
-  const out = [...server];
-  for (const item of local) {
-    if (item.pending && !seen.has(item.id)) out.push(item);
+  const serverIds = new Set(server.map((item) => item.id));
+  const localById = new Map(local.map((item) => [item.id, item]));
+  const out: DiaryAnnotation[] = [];
+  for (const item of server) {
+    const pending = localById.get(item.id);
+    if (pending?.pending && pending.pendingAction === "move") {
+      // Keep the unsent position of an offline drag; everything else (text,
+      // author, label) stays the server's authoritative copy.
+      out.push({
+        ...item,
+        price: pending.price ?? item.price,
+        time_ms: pending.time_ms ?? item.time_ms,
+        pending: true,
+        pendingAction: "move",
+      });
+    } else {
+      out.push(item);
+    }
   }
+  const pendingAdds = local.filter(
+    (item) =>
+      item.pending &&
+      item.pendingAction !== "move" &&
+      !serverIds.has(item.id),
+  );
+  out.push(...pendingAdds);
   return out.sort((a, b) => a.created_ms - b.created_ms || a.id.localeCompare(b.id));
 }
 
 /**
+ * Apply a chart drag to the local copy before the server acknowledges it.
+ * A still-unsent new annotation stays an `add` (its latest position rides in
+ * the add request); an already saved one becomes a pending `move`.
+ */
+export function moveAnnotationLocally(
+  items: readonly DiaryAnnotation[],
+  id: string,
+  position: { price: number; time_ms?: number },
+): DiaryAnnotation[] {
+  return items.map((item) => {
+    if (item.id !== id) return item;
+    return {
+      ...item,
+      price: position.price,
+      ...(item.kind === "note" && position.time_ms !== undefined
+        ? { time_ms: position.time_ms }
+        : {}),
+      pending: true,
+      pendingAction: item.pending && item.pendingAction === "add" ? "add" : "move",
+    };
+  });
+}
+
+const NOTE_DRAWING_PREFIX = "annot-note-";
+const LEVEL_DRAWING_PREFIX = "annot-level-";
+
+/** Chart drawing id -> the annotation it renders (null for trader drawings). */
+export function annotationFromDrawingId(
+  drawingId: string,
+): { id: string; kind: "note" | "level" } | null {
+  if (drawingId.startsWith(NOTE_DRAWING_PREFIX)) {
+    return { id: drawingId.slice(NOTE_DRAWING_PREFIX.length), kind: "note" };
+  }
+  if (drawingId.startsWith(LEVEL_DRAWING_PREFIX)) {
+    return { id: drawingId.slice(LEVEL_DRAWING_PREFIX.length), kind: "level" };
+  }
+  return null;
+}
+
+/** One-line chip text: long/multi-line notes stay readable on the canvas. */
+function chipTitle(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 140 ? flat.slice(0, 139) + "…" : flat;
+}
+
+/**
  * Turn annotations of ONE selected trade into the chart's drawing primitives:
- * each level becomes a horizontal ray from the entry bar, and the text notes
- * become one compact note chip at the exit. Same primitives as the terminal,
- * so nothing about the chart's layout changes.
+ * each level becomes a horizontal ray from the entry bar, and every text note
+ * is its own floating chip anchored to the bar/price it was placed on. Same
+ * primitives as the terminal, so nothing about the chart's layout changes.
  */
 export function annotationDrawings(
   annotations: readonly DiaryAnnotation[],
@@ -155,32 +236,28 @@ export function annotationDrawings(
     .sort((a, b) => a.created_ms - b.created_ms || a.id.localeCompare(b.id));
   const out: Drawing[] = [];
   for (const item of relevant) {
-    if (item.kind !== "level" || !finitePositive(item.price)) continue;
-    const label = item.label?.trim() ?? "";
+    if (item.kind === "level") {
+      if (!finitePositive(item.price)) continue;
+      const label = item.label?.trim() ?? "";
+      out.push({
+        id: `${LEVEL_DRAWING_PREFIX}${item.id}`,
+        kind: "ray",
+        t0: trade.entry_time_ms,
+        price: item.price,
+        color: "#e0af68",
+        title: label || `уровень ${item.price}`,
+      });
+      continue;
+    }
+    if (typeof item.text !== "string" || item.text.trim() === "") continue;
+    // Older notes have no position: keep them visible at the exit.
     out.push({
-      id: `annot-level-${item.id}`,
-      kind: "ray",
-      t0: trade.entry_time_ms,
-      price: item.price,
-      color: "#e0af68",
-      title: label || `уровень ${item.price}`,
-    });
-  }
-  const notes = relevant
-    .filter((item): item is DiaryAnnotation & { text: string } =>
-      item.kind === "note" && typeof item.text === "string" && item.text.trim() !== "",
-    )
-    .map((item) => item.text.trim());
-  if (notes.length > 0) {
-    const joined = notes.join(" · ");
-    const title = joined.length > 90 ? joined.slice(0, 89) + "…" : joined;
-    out.push({
-      id: `annot-note-${key}`,
+      id: `${NOTE_DRAWING_PREFIX}${item.id}`,
       kind: "note",
-      t0: trade.exit_time_ms,
-      price: trade.exit_price,
+      t0: item.time_ms ?? trade.exit_time_ms,
+      price: finitePositive(item.price) ? item.price : trade.exit_price,
       color: "#e0af68",
-      title,
+      title: chipTitle(item.text),
     });
   }
   return out;
