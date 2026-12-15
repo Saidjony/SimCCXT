@@ -538,47 +538,6 @@ td, th { padding: 3px 4px; }
 }
 .diary-stat strong { font-size: 14px; font-variant-numeric: tabular-nums; }
 
-/* "When do I trade": a 24-hour histogram of entry hours (UTC). */
-.diary-activity {
-  display: grid;
-  grid-template-columns: minmax(170px, 210px) minmax(0, 1fr);
-  gap: 14px;
-  align-items: center;
-  margin-bottom: 10px;
-  padding: 8px 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background:
-    radial-gradient(120% 160% at 0% 0%, rgba(74, 158, 196, 0.11), transparent 55%),
-    var(--panel);
-}
-.diary-activity-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.diary-activity-peak {
-  font-size: 19px; font-weight: 600; line-height: 1.15;
-  color: var(--accent); font-variant-numeric: tabular-nums;
-  text-shadow: 0 0 18px rgba(74, 158, 196, 0.35);
-}
-.diary-activity-sub { color: var(--muted); font-size: 12px; }
-.diary-activity-chart { min-width: 0; }
-.activity-bars {
-  display: flex; align-items: flex-end; gap: 3px;
-  height: 42px;
-}
-.activity-bar {
-  flex: 1 1 0; min-width: 0;
-  border-radius: 3px 3px 1px 1px;
-  transition: filter 120ms ease, background 120ms ease;
-}
-.activity-bar:hover { filter: brightness(1.3); }
-.activity-bar.peak { box-shadow: 0 0 12px rgba(74, 158, 196, 0.6); }
-.activity-axis {
-  display: flex; justify-content: space-between;
-  margin-top: 4px; color: var(--muted); font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-@media (max-width: 640px) {
-  .diary-activity { grid-template-columns: 1fr; gap: 8px; }
-}
 .diary-symbols { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .diary-toolbar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -626,15 +585,15 @@ td, th { padding: 3px 4px; }
 /* Trade annotations: the card and its trigger float over the chart's existing
    box, so no diary panel/table/chart dimension changes. */
 .diary-annot {
-  position: absolute; top: 8px; right: 8px; bottom: 8px; z-index: 8;
+  position: absolute; top: 8px; right: 82px; bottom: 8px; z-index: 8;
   display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
   pointer-events: none;
 }
 .diary-annot-btn {
   pointer-events: auto;
-  padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px;
+  padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px;
   background: rgba(11, 14, 19, 0.85); color: var(--text);
-  font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
 .diary-annot-btn:hover, .diary-annot-btn[aria-expanded="true"] {
   border-color: var(--accent); color: var(--text);
