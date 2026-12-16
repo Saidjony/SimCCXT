@@ -32,9 +32,9 @@ export function subscribeSim(
  * Background download of the whole watchlist into THIS browser's cache.
  *
  * The point is that a coin is ready BEFORE the user clicks it: coins whose
- * data is already cached (and not due for a refresh) cost one disk read, and
- * the rest are downloaded one after another so the venue's per-IP rate limit
- * is never spent in a burst.
+ * data is already cached cost one disk read (cached series never refresh while
+ * the coin stays in the watchlist), and a newly added coin is downloaded once,
+ * one at a time so the venue's per-IP rate limit is never spent in a burst.
  *
  * Re-runs are safe by design: the provider serves anything already cached for
  * the same date window from disk, so re-entering the page the same day does not
@@ -146,27 +146,46 @@ export function availableTimeframes(): readonly Timeframe[] {
   return TIMEFRAMES;
 }
 
-/** Request current prices for the watchlist directly from each coin's venue. */
+/** Ticker lookups currently on the wire, keyed `exchange|symbol`. */
+const quoteLookups = new Set<string>();
+
+/**
+ * Fetch a watchlist quote ONCE per added coin and persist it in the store.
+ * Coins that already have a stored quote (success or failure) are skipped, so
+ * page reloads and watchlist re-renders never repeat the request.
+ */
 export function lookupMarketsSim(targets: readonly MarketTarget[]): void {
   const unique = uniqueTargets(targets);
   if (unique.length === 0) return;
+  const state = getState();
+  const pending = unique.filter(({ symbol, exchange }) => {
+    const key = `${exchange}|${symbol}`;
+    if (state.marketQuotes[key] || quoteLookups.has(key)) return false;
+    quoteLookups.add(key);
+    return true;
+  });
+  if (pending.length === 0) return;
   void (async () => {
     const quotes: Array<{ symbol: string; exchange: ExchangeId; last: number }> = [];
     const failures: Array<{ symbol: string; exchange: ExchangeId; error: string }> = [];
-    await Promise.all(unique.map(async ({ symbol, exchange }) => {
-      try {
-        const last = await downloadTicker(exchange, symbol);
-        if (last !== null && last > 0) quotes.push({ symbol, exchange, last });
-        else failures.push({ symbol, exchange, error: "нет цены" });
-      } catch (error) {
-        failures.push({
-          symbol,
-          exchange,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }));
-    store.applyMarketLookup(quotes, failures);
+    try {
+      await Promise.all(pending.map(async ({ symbol, exchange }) => {
+        try {
+          const last = await downloadTicker(exchange, symbol);
+          if (last !== null && last > 0) quotes.push({ symbol, exchange, last });
+          else failures.push({ symbol, exchange, error: "нет цены" });
+        } catch (error) {
+          failures.push({
+            symbol,
+            exchange,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }));
+      store.applyMarketLookup(quotes, failures);
+    } finally {
+      for (const { symbol, exchange } of pending) quoteLookups.delete(`${exchange}|${symbol}`);
+    }
   })();
 }
 

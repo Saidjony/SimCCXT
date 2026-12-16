@@ -18,7 +18,8 @@ const DB_NAME = "simccxt.market.v2";
 const DB_VERSION = 1;
 const STORE = "ranges";
 
-/** A cached window: first/last bar requested, and when to refresh it again. */
+/** A cached window: first/last bar requested. `freshUntil` is a legacy
+ *  manifest field kept for compatibility; windows no longer expire by age. */
 interface Range {
   from: number;
   to: number;

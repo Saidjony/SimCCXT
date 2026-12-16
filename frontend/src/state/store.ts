@@ -65,6 +65,45 @@ export interface MarketQuote {
   error?: string;
 }
 
+/**
+ * Watchlist quotes are fetched ONCE when the coin is added and then kept in
+ * localStorage, so reopening the site (or going offline) never re-requests a
+ * ticker for an already-added coin. Removing the coin drops its quote, so
+ * adding it back later fetches it once again.
+ */
+const MARKET_QUOTES_KEY = "simccxt.market-quotes.v1";
+
+function loadMarketQuotes(): Record<string, MarketQuote> {
+  try {
+    const raw = window.localStorage.getItem(MARKET_QUOTES_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, MarketQuote> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const rec = value as { exchange?: unknown; last?: unknown; error?: unknown };
+      if (EXCHANGE_IDS.includes(rec.exchange as ExchangeId)
+        && typeof rec.last === "number" && Number.isFinite(rec.last) && rec.last > 0) {
+        out[key] = { exchange: rec.exchange as ExchangeId, last: rec.last };
+      } else if (rec.exchange === null && typeof rec.error === "string") {
+        out[key] = { exchange: null, last: 0, error: rec.error };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistMarketQuotes(quotes: Record<string, MarketQuote>): void {
+  try {
+    window.localStorage.setItem(MARKET_QUOTES_KEY, JSON.stringify(quotes));
+  } catch {
+    // storage unavailable: quotes still work for this page load
+  }
+}
+
 /** One quote slot per coin AND venue: the same symbol may be watched twice. */
 export function quoteKey(exchange: ExchangeId, symbol: string): string {
   return `${exchange}|${symbol}`;
@@ -737,7 +776,7 @@ let state: SimState = {
   fixedRiskUsdt: initialUi.fixedRiskUsdt,
   feeRates: null,
   watchlist: loadWatchlist(),
-  marketQuotes: {},
+  marketQuotes: loadMarketQuotes(),
   criteria: loadCriteria(),
   chartCriteria: loadChartCriteria(),
   nick: loadUser().name,
@@ -1028,6 +1067,7 @@ export const store = {
       };
     }
     set({ marketQuotes });
+    persistMarketQuotes(marketQuotes);
   },
   applyAccount(account: AccountSnapshot): void {
     set({ account });
@@ -1319,6 +1359,7 @@ export const store = {
     set(patch);
     persistDrawings(drawingsBySymbol);
     persistChartCriteria(chartCriteria);
+    persistMarketQuotes(marketQuotes);
   },
 };
 

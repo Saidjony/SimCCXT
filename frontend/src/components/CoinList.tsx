@@ -178,10 +178,15 @@ export function CoinList(): JSX.Element {
     return entry.venues[0];
   };
 
-  const commit = (norm: string, venue: ExchangeId): boolean => {
+  const commit = (norm: string, venue: ExchangeId, last?: number | null): boolean => {
     if (store.addCoin(norm, venue) === null) {
       setFormErr("такая монета уже в списке");
       return false;
+    }
+    // The catalog / venue probe already returned a price: store it as the
+    // coin's one quote instead of asking the venue a second time.
+    if (typeof last === "number" && Number.isFinite(last) && last > 0) {
+      store.applyMarketLookup([{ symbol: norm, exchange: venue, last }], []);
     }
     rememberVenue(norm, venue);
     setInput("");
@@ -211,7 +216,7 @@ export function CoinList(): JSX.Element {
     // immediately instead of probing four exchanges again.
     const known = catalog.find((entry) => entry.symbol === norm);
     if (known) {
-      commit(norm, venueFor(known));
+      commit(norm, venueFor(known), known.last);
       return;
     }
     setResolving(true);
@@ -227,7 +232,7 @@ export function CoinList(): JSX.Element {
         );
         return;
       }
-      commit(norm, scan.exchange);
+      commit(norm, scan.exchange, scan.last);
     } finally {
       setResolving(false);
     }
@@ -235,7 +240,7 @@ export function CoinList(): JSX.Element {
 
   const pickSuggestion = (entry: CatalogEntry): void => {
     setFormErr(null);
-    commit(entry.symbol, venueFor(entry));
+    commit(entry.symbol, venueFor(entry), entry.last);
   };
 
   const flagged = watchlist.filter((c) => c.flagged);

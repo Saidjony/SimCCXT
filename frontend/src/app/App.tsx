@@ -47,10 +47,7 @@ export function useBackgroundPreload(): void {
     if (status !== "open" || targets.length === 0) return;
     const state = getState();
     const missing = state.watchlist
-      .filter((coin) => {
-        const quote = state.marketQuotes[quoteKey(coin.exchange, coin.symbol)];
-        return !quote || quote.exchange !== coin.exchange;
-      })
+      .filter((coin) => !state.marketQuotes[quoteKey(coin.exchange, coin.symbol)])
       .map((coin) => ({ symbol: coin.symbol, exchange: coin.exchange }));
     if (missing.length > 0) lookupMarketsSim(missing);
   }, [status, targets]);

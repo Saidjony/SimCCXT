@@ -2,8 +2,9 @@
 //
 // OPFS, IndexedDB and `fetch` are replaced with in-memory fakes, so these tests
 // pin down exactly what the user sees: a window is downloaded once, a reload or
-// a coin switch costs nothing, a stale window refreshes only its tail, and a
-// removed coin loses its cache.
+// a coin switch costs nothing, cached data never refreshes while the coin stays
+// in the watchlist, and a removed coin loses its cache so re-adding downloads
+// it once again.
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 
@@ -189,20 +190,18 @@ describe("provider: download once", () => {
     assert.ok(rows.length > 0);
   });
 
-  it("refreshes only the tail once the window's day is over", async () => {
+  it("never refreshes a cached window, even after its old expiry day", async () => {
     await provider.loadBaseBars("binance", "BTC/USDT", WINDOW.start, WINDOW.end);
     const first = harness.fetches.length;
-    // Pretend the saved window expired yesterday.
+    // Older builds wrote an expiry day into the manifest; existing caches with
+    // an expired value must also stay local for good.
     const key = "binance|BTC/USDT";
     const windows = harness.manifest.get(key)!;
     harness.manifest.set(key, windows.map((w) => ({ ...w, freshUntil: Date.now() - DAY })));
     const fresh = await import(`../src/market/provider.ts?expired=${Date.now()}`);
-    const later = WINDOW.end + 12 * BAR; // a handful of new bars
-    await fresh.loadBaseBars("binance", "BTC/USDT", WINDOW.start, later);
-    const extra = harness.fetches.length - first;
-    assert.ok(extra >= 1, "the stale window is refreshed once");
-    assert.ok(extra <= 2, `only the tail is fetched, got ${extra} requests`);
-    assert.equal(harness.fetches[harness.fetches.length - 1].start >= WINDOW.end, true);
+    const rows = await fresh.loadBaseBars("binance", "BTC/USDT", WINDOW.start, WINDOW.end);
+    assert.equal(harness.fetches.length, first, "cached data must not refresh by age");
+    assert.ok(rows.length > 0);
   });
 });
 

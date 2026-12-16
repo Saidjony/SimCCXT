@@ -750,6 +750,8 @@ function probeWithTimeout(exchange: ExchangeId, symbol: string): Promise<VenuePr
 export interface VenueScan {
   /** The venue that lists the symbol and answers first in preference order. */
   exchange: ExchangeId | null;
+  /** Price the winning probe already fetched, reused as the coin's quote. */
+  last: number | null;
   /** Venues that answered (so "not listed" is an honest verdict). */
   reachable: ExchangeId[];
   /** Venues that could not be contacted (region block, offline, timeout). */
@@ -760,8 +762,12 @@ function summarizeProbes(probes: VenueProbe[], preferred: ExchangeId): VenueScan
   const order: ExchangeId[] = [preferred, ...EXCHANGE_IDS.filter((id) => id !== preferred)];
   const winner = order.find((exchange) =>
     probes.some((probe) => probe.exchange === exchange && probe.last !== null)) ?? null;
+  const winnerProbe = winner
+    ? probes.find((probe) => probe.exchange === winner && probe.last !== null)
+    : undefined;
   return {
     exchange: winner,
+    last: winnerProbe?.last ?? null,
     reachable: probes.filter((probe) => probe.reachable).map((probe) => probe.exchange),
     unreachable: probes.filter((probe) => !probe.reachable).map((probe) => probe.exchange),
   };
@@ -788,7 +794,7 @@ export async function scanVenues(
     const first = await probeWithTimeout(remembered, symbol);
     if (first.last !== null) {
       rememberVenue(symbol, remembered);
-      return { exchange: remembered, reachable: [remembered], unreachable: [] };
+      return { exchange: remembered, last: first.last, reachable: [remembered], unreachable: [] };
     }
     if (first.reachable) forgetVenue(symbol);
     const rest = await Promise.all(

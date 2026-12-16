@@ -11,9 +11,10 @@
 //    requested window — down to the same end date — nothing is fetched again,
 //    even if the clock has since moved past that end. Otherwise opening the
 //    same coin twice re-downloaded up to a day of bars for nothing.
-// 3. Every cache write also records an expiry: the moment the requested end
-//    date + one day. Until then the series is served from disk untouched; after
-//    it, the window is refreshed once.
+// 3. A coin's cached data never expires or refreshes while the coin stays in
+//    the watchlist: after the one download at add time the chart uses only
+//    local data. Removing the coin evicts its cache (see `evictSeries`), so
+//    adding it back later downloads it once again.
 // 4. All requests for one series are serialized through a single queue, so
 //    chart panes, the warm-up and a coin switch can never duplicate a download.
 
@@ -30,7 +31,8 @@ import { BASE_TIMEFRAME } from "./timeframes.ts";
 /** Bars kept per series in memory (a 2-year 5m window is ~210k). */
 const MEMORY_LIMIT = 250_000;
 const BAR_MS = 300_000;
-const DAY_MS = 86_400_000;
+/** Cached windows stay valid while the coin is in the watchlist. */
+const FRESH_FOREVER = Number.MAX_SAFE_INTEGER;
 /** Slack at the START of a window: the venue may have no bar exactly on the
  *  boundary (a listing, a short outage), so one bar of tolerance is fine. */
 const COVERAGE_SLACK_MS = BAR_MS;
@@ -63,7 +65,7 @@ interface CachedRange {
   /** First and last bar requested (bar-aligned, inclusive). */
   from: number;
   to: number;
-  /** When this window should be refreshed again. */
+  /** Legacy expiry field kept for manifest compatibility; ignored by reads. */
   freshUntil: number;
 }
 
@@ -299,7 +301,6 @@ export async function loadBaseBars(
   if (!options.force && running) return running.then((rows) => windowOf(rows, startMs, endMs));
 
   const task = serialize(key, async () => {
-    const now = Date.now();
     // Memory may have been filled while this call waited in the queue.
     if (!options.force && memoryCovers(memory.get(key), from, to)) {
       return windowOf(memory.get(key)!.rows, startMs, endMs);
@@ -311,9 +312,9 @@ export async function loadBaseBars(
     const covers = (window: CachedRange): boolean =>
       window.from <= from + REFRESH_SLACK_MS && window.to >= to - REFRESH_SLACK_MS;
 
-    // A window downloaded for this date range and not due for a refresh: read
-    // it back and never touch the network.
-    const reusable = windows.find((window) => window.freshUntil > now && covers(window));
+    // A window downloaded once is served from disk forever while the coin is
+    // in the watchlist: no age-based refresh, no automatic tail update.
+    const reusable = windows.find(covers);
     if (!options.force && reusable) {
       const rows = mergeRows(memory.get(key)?.rows ?? [], await readCachedBars(exchange, symbol));
       // Trust the manifest, not the bars' timestamps: an exchange returns the
@@ -326,10 +327,9 @@ export async function loadBaseBars(
       }
     }
 
-    // The request is inside a window we already downloaded, but that window is
-    // due for a refresh: keep its bars, re-record it (and fetch only whatever
-    // lies past its end). Re-downloading a day of bars for a page reload is the
-    // behaviour this cache exists to avoid.
+    // Only reached when the cached file could not be read, or when an explicit
+    // different date window extends past/ before what was downloaded: extend
+    // that window instead of re-downloading the whole request again.
     const coveredWindow = windows.find(covers);
     // Otherwise extend the closest known window on one side instead of
     // downloading the whole request again — but only when the request actually
@@ -388,8 +388,8 @@ export async function loadBaseBars(
           rememberEnd(endMs);
           const record: CachedRange =
             side === "head"
-              ? { from, to: base.to, freshUntil: base.freshUntil }
-              : { from: base.from, to: to + PAD_MS, freshUntil: endMs + DAY_MS };
+              ? { from, to: base.to, freshUntil: FRESH_FOREVER }
+              : { from: base.from, to: to + PAD_MS, freshUntil: FRESH_FOREVER };
           rememberWindow(key, record);
           await writeCachedBars(exchange, symbol, rows, record);
         }
@@ -408,7 +408,7 @@ export async function loadBaseBars(
     let rows = mergeRows(previous, downloaded);
     if (rows.length > MEMORY_LIMIT) rows = rows.slice(rows.length - MEMORY_LIMIT);
     memory.set(key, { exchange, symbol, rows });
-    const record: CachedRange = { from: from - PAD_MS, to: to + PAD_MS, freshUntil: endMs + DAY_MS };
+    const record: CachedRange = { from: from - PAD_MS, to: to + PAD_MS, freshUntil: FRESH_FOREVER };
     rememberEnd(endMs);
     if (shift > 0) rememberShift(Math.ceil(shift / BAR_MS) + 1);
     await recordWindow(key, exchange, symbol, record);
@@ -520,7 +520,7 @@ export async function cacheState(
   return {
     known,
     bars: entry?.rows.length ?? 0,
-    fresh: !!known && known.freshUntil > Date.now(),
+    fresh: !!known,
   };
 }
 
