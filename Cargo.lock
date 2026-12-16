@@ -720,6 +720,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",
+ "flate2",
  "futures-util",
  "serde",
  "serde_json",

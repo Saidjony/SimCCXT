@@ -67,6 +67,7 @@ import {
   saveCachedAnnotations,
 } from "../trade/diaryNotes";
 import { buildReview } from "../trade/review";
+import { drainSseEvents } from "../trade/sse";
 import { buildLocalDiary } from "../trade/localDiary";
 import { pauseLocalEngine } from "../replay/localEngine";
 import { aggregateCandles } from "../market/aggregate";
@@ -157,8 +158,6 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const [overview, setOverview] = useState(false);
   /** Candles are being (re)loaded: the chart should say so, not "no bars". */
   const [chartLoading, setChartLoading] = useState(false);
-  /** A successful snapshot exists; gates the realtime stream. */
-  const hasDiary = !error && diary !== null;
 
   // Shared notes/levels on completed trades. Shown immediately from the local
   // cache, then reconciled with the server copy (which every visitor shares).
@@ -513,7 +512,11 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return map;
   }, [visibleTrades, candles, diary?.risk_usdt]);
 
-  // Diary JSON (404 ⇒ the trader disconnected while we were loading).
+  // Diary load + realtime updates are ONE HTTP connection: the SSE response
+  // starts with the current snapshot, so a remote diary no longer fetches the
+  // same JSON twice. Reconnects retry after a short pause; a 404 (trader went
+  // offline, or the API is online-only) stops immediately. The browser's own
+  // diary is built locally and never opens the stream.
   useEffect(() => {
     const local = buildLocalDiary(nick);
     if (local) {
@@ -523,73 +526,116 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
       return;
     }
     let alive = true;
+    let gotSnapshot = false;
+    let controller: AbortController | null = null;
+    let retryTimer: number | undefined;
     setLoading(true);
     setError("");
-    fetch(`${apiUrl()}/api/trader/${encodeURIComponent(nick)}`)
-      .then(async (res) => {
-        if (res.status === 404) {
-          // The API is online-only by design: 404 means "no live session",
-          // not "the server is down" — say exactly that.
-          setError(`Трейдер «${nick}» не в сети — дневник отвечает только для онлайн-сессий.`);
-          return null;
-        }
-        if (!res.ok) {
-          const body: unknown = await res.json().catch(() => null);
-          const detail =
-            body !== null && typeof body === "object" && typeof (body as { error?: unknown }).error === "string"
-              ? (body as { error: string }).error
-              : `HTTP ${res.status}`;
-          setError(`Дневник недоступен: ${detail}`);
-          return null;
-        }
-        return (await res.json()) as DiaryData;
-      })
-      .then((data) => {
-        if (!alive || !data) return;
-        if (data.error) setError(String(data.error));
-        else setDiary(data);
-      })
-      .catch((e: unknown) => {
-        if (!alive) return;
-        setError(
-          e instanceof Error
-            ? `Дневник недоступен: ${e.message} (сервер оффлайн?)`
-            : "Дневник недоступен",
-        );
-      })
-      .finally(() => alive && setLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [nick]);
 
-  // Realtime diary: the server keeps an SSE stream open and sends a fresh
-  // snapshot whenever the trader's trades, open position or drawings change.
-  // Only opened once the diary exists (a 404 must not reconnect forever) and
-  // never for the browser's own local diary.
-  useEffect(() => {
-    if (!hasDiary) return;
-    if (buildLocalDiary(nick)) return;
-    if (typeof EventSource === "undefined") return;
-    const source = new EventSource(
-      `${apiUrl()}/api/trader/${encodeURIComponent(nick)}/stream`,
-    );
-    source.onmessage = (event) => {
+    const applyFrame = (text: string): void => {
+      let parsed: unknown;
       try {
-        const data = JSON.parse(String(event.data)) as DiaryData;
-        if (data && data.type === "diary" && data.nick === nick && !data.error) {
-          setDiary(data);
-          setError("");
-          setLoading(false);
-        }
+        parsed = JSON.parse(text);
       } catch {
-        // Malformed frame: ignore it, EventSource keeps the connection alive.
+        return;
+      }
+      if (!parsed || typeof parsed !== "object") return;
+      const data = parsed as Record<string, unknown>;
+      if (data.nick !== nick) return;
+      if (data.type === "diary") {
+        if (typeof data.error === "string" && data.error) {
+          setError(data.error);
+          setLoading(false);
+          return;
+        }
+        gotSnapshot = true;
+        setDiary(parsed as DiaryData);
+        setError("");
+        setLoading(false);
+      } else if (data.type === "diary_patch") {
+        const patch: Partial<DiaryData> = {};
+        if (Array.isArray(data.positions)) {
+          patch.positions = data.positions as DiaryData["positions"];
+        }
+        if (data.stats && typeof data.stats === "object") {
+          patch.stats = data.stats as DiaryData["stats"];
+        }
+        if (typeof data.equity === "number") patch.equity = data.equity;
+        setDiary((prev) => (prev && prev.nick === nick ? { ...prev, ...patch } : prev));
       }
     };
-    return () => source.close();
-    // `hasDiary` flips false→true once; later snapshots keep it true and must
-    // not reopen the stream.
-  }, [nick, hasDiary]);
+
+    const connect = async (): Promise<void> => {
+      if (!alive) return;
+      controller = new AbortController();
+      try {
+        const res = await fetch(
+          `${apiUrl()}/api/trader/${encodeURIComponent(nick)}/stream`,
+          {
+            signal: controller.signal,
+            headers: { Accept: "text/event-stream" },
+            cache: "no-store",
+          },
+        );
+        if (!alive) return;
+        if (res.status === 404) {
+          setError(`Трейдер «${nick}» не в сети — дневник отвечает только для онлайн-сессий.`);
+          setLoading(false);
+          return;
+        }
+        if (!res.ok || !res.body) {
+          const body: unknown = await res.json().catch(() => null);
+          const detail =
+            body !== null &&
+            typeof body === "object" &&
+            typeof (body as { error?: unknown }).error === "string"
+              ? (body as { error: string }).error
+              : `HTTP ${res.status}`;
+          if (alive) {
+            setError(`Дневник недоступен: ${detail}`);
+            setLoading(false);
+          }
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (!alive) return;
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const drained = drainSseEvents(buffer);
+          buffer = drained.rest;
+          for (const frame of drained.events) applyFrame(frame);
+        }
+      } catch (e: unknown) {
+        if (!alive) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        if (!gotSnapshot) {
+          setError(
+            e instanceof Error
+              ? `Дневник недоступен: ${e.message} (сервер оффлайн?)`
+              : "Дневник недоступен",
+          );
+          setLoading(false);
+        }
+      }
+      if (!alive) return;
+      // The server closed the stream or the network dropped: reconnect and
+      // receive a fresh full snapshot (which also heals any missed patch).
+      retryTimer = window.setTimeout(() => {
+        void connect();
+      }, gotSnapshot ? 2500 : 1500);
+    };
+
+    void connect();
+    return () => {
+      alive = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      controller?.abort();
+    };
+  }, [nick]);
 
   // Candles around the trades of the active symbol — not the whole replay
   // window. The chart only has to explain what the trader did. The overview

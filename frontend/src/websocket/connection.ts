@@ -190,7 +190,7 @@ export function lookupMarketsSim(targets: readonly MarketTarget[]): void {
 }
 
 /** Silence longer than this (with a live socket) means the link is dead.
- *  The server sends a connection-level keepalive every 5 s, independent of
+ *  The server sends a connection-level keepalive every 15 s, independent of
  *  the engine thread, so a long CCXT load no longer looks like a dead link. */
 const WATCHDOG_MS = 45000;
 /** A subscribe can park on the background series loader for a long time:

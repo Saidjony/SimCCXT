@@ -26,3 +26,6 @@ csv = "1.3"
 # 3.6 switches rustls to aws-lc-rs (post-quantum) and adds a cmake/C build;
 # stay on the 3.5 patch line until that trade-off is worth it.
 ureq = "~3.5.2"
+# Already in the dependency tree through ureq; direct use lets the JSON API
+# (klines, diary snapshots) answer gzip-compressed, cutting VPS egress.
+flate2 = "1"

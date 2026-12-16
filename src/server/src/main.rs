@@ -790,6 +790,52 @@ fn diary_rank(drawings: usize, orders: usize, fills: usize) -> (u8, usize, usize
     (u8::from(total > 0), total, drawings)
 }
 
+/// What changed between two snapshots of one diary.
+///
+/// An open position moves its mark price every tick while the closed trade
+/// ledger, drawings and settings stay the same. Sending the whole diary for
+/// that would re-send every trade each second to every viewer; a tiny patch
+/// with just the changed dynamic fields is enough for the page to update.
+enum DiaryDelta {
+    Unchanged,
+    Patch(Value),
+    Full,
+}
+
+fn diary_delta(prev: &Value, next: &Value) -> DiaryDelta {
+    if prev == next {
+        return DiaryDelta::Unchanged;
+    }
+    if let (Some(a), Some(b)) = (prev.as_object(), next.as_object()) {
+        if a.len() == b.len() {
+            let structural_same = a.iter().all(|(key, value)| {
+                matches!(key.as_str(), "positions" | "stats" | "equity")
+                    || b.get(key).is_some_and(|other| other == value)
+            });
+            if structural_same {
+                let mut patch = serde_json::Map::new();
+                patch.insert("type".into(), json!("diary_patch"));
+                if let Some(nick) = next.get("nick") {
+                    patch.insert("nick".into(), nick.clone());
+                }
+                let mut changed = false;
+                for key in ["positions", "stats", "equity"] {
+                    if a.get(key) != b.get(key) {
+                        if let Some(value) = b.get(key) {
+                            patch.insert(key.into(), value.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    return DiaryDelta::Patch(Value::Object(patch));
+                }
+            }
+        }
+    }
+    DiaryDelta::Full
+}
+
 /// Union of the drawings published by every session under one nick, richest
 /// session first, deduped by id. A reload publishes the current chart to the
 /// fresh session while the parked one keeps the rest, so a single
@@ -839,6 +885,9 @@ struct Engine {
     diary_dirty: HashSet<String>,
     /// Per-nick throttle so a playing session cannot rebuild the diary 10×/s.
     diary_last_push: HashMap<String, std::time::Instant>,
+    /// Last snapshot pushed per nick, used to skip identical frames and to
+    /// send a compact patch when only open-position marks moved.
+    diary_last_snapshot: HashMap<String, Value>,
 }
 
 /// A session kept alive after its socket closed, waiting for the tab to
@@ -1192,6 +1241,7 @@ impl Engine {
             diary_tx: None,
             diary_dirty: HashSet::new(),
             diary_last_push: HashMap::new(),
+            diary_last_snapshot: HashMap::new(),
         }
     }
 
@@ -1249,8 +1299,25 @@ impl Engine {
             self.diary_last_push.insert(nick.clone(), now);
             let diary = self.build_diary(&nick);
             if diary.get("error").is_none() {
-                let body = serde_json::to_string(&diary).unwrap_or_default();
-                let _ = tx.send(body);
+                let body = match self.diary_last_snapshot.get(&nick) {
+                    Some(prev) => match diary_delta(prev, &diary) {
+                        DiaryDelta::Unchanged => None,
+                        DiaryDelta::Patch(patch) => {
+                            Some(serde_json::to_string(&patch).unwrap_or_default())
+                        }
+                        DiaryDelta::Full => {
+                            Some(serde_json::to_string(&diary).unwrap_or_default())
+                        }
+                    },
+                    None => Some(serde_json::to_string(&diary).unwrap_or_default()),
+                };
+                if self.diary_last_snapshot.len() >= 1024 {
+                    self.diary_last_snapshot.clear();
+                }
+                self.diary_last_snapshot.insert(nick.clone(), diary);
+                if let Some(body) = body {
+                    let _ = tx.send(body);
+                }
             }
         }
     }
@@ -2856,7 +2923,7 @@ async fn handle_conn(
     let mut write = async move {
         // Local keepalive, independent of the engine: a long CCXT download on
         // the engine thread must not look like a dead link to the browser.
-        let mut beat = tokio::time::interval(Duration::from_secs(5));
+        let mut beat = tokio::time::interval(Duration::from_secs(15));
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let text = tokio::select! {
@@ -3428,7 +3495,26 @@ struct CachedKline {
     stored: std::time::Instant,
 }
 
+struct CachedTicker {
+    body: String,
+    stored: std::time::Instant,
+}
+
 static KLINE_CACHE: OnceLock<Mutex<HashMap<String, CachedKline>>> = OnceLock::new();
+static TICKER_CACHE: OnceLock<Mutex<HashMap<String, CachedTicker>>> = OnceLock::new();
+/// One async mutex per upstream URL: concurrent misses for the same page wait
+/// for the first fetch instead of asking the venue once per viewer.
+static URL_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+/// Watchlist quotes are fetched once per browser and never auto-refreshed, so
+/// a few minutes of sharing between different browsers is plenty.
+const TICKER_TTL: Duration = Duration::from_secs(300);
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// A window that ends inside the last hour may include the still-forming bar,
 /// so it is revalidated after two minutes. Older pages are immutable.
@@ -3438,6 +3524,28 @@ fn kline_ttl(query: &KlineQuery, now_ms: i64) -> Option<Duration> {
     } else {
         None
     }
+}
+
+/// Browser cache policy matching the server TTL: old pages never change,
+/// recent ones are revalidated after two minutes.
+fn kline_cache_control(query: &KlineQuery) -> &'static str {
+    if kline_ttl(query, unix_now_ms()).is_none() {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=120"
+    }
+}
+
+fn url_lock(url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = URL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 4096 {
+        guard.clear();
+    }
+    guard
+        .entry(url.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn kline_cache_dir() -> PathBuf {
@@ -3454,25 +3562,16 @@ fn kline_cache_path(url: &str) -> PathBuf {
     kline_cache_dir().join(format!("{:016x}.json", hasher.finish()))
 }
 
-/// Fetch one klines page, from memory/disk cache when fresh. Blocking `ureq`
-/// runs on a blocking thread so the async accept loop never stalls.
-async fn fetch_klines(query: KlineQuery) -> Result<String, String> {
-    let url = kline_url(&query);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0);
-    let ttl = kline_ttl(&query, now_ms);
-    let fresh = |stored: std::time::Instant| ttl.map_or(true, |ttl| stored.elapsed() < ttl);
+fn kline_cached(url: &str, ttl: Option<Duration>) -> Option<String> {
     let cache = KLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.get(&url) {
-            if fresh(entry.stored) {
-                return Ok(entry.body.clone());
+        if let Some(entry) = guard.get(url) {
+            if ttl.map_or(true, |ttl| entry.stored.elapsed() < ttl) {
+                return Some(entry.body.clone());
             }
         }
     }
-    let path = kline_cache_path(&url);
+    let path = kline_cache_path(url);
     let disk_fresh = match ttl {
         None => true,
         Some(ttl) => std::fs::metadata(&path)
@@ -3485,31 +3584,39 @@ async fn fetch_klines(query: KlineQuery) -> Result<String, String> {
         if let Ok(body) = std::fs::read_to_string(&path) {
             if !body.is_empty() {
                 if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= 4096 {
+                        guard.clear();
+                    }
                     guard.insert(
-                        url.clone(),
+                        url.to_string(),
                         CachedKline {
                             body: body.clone(),
                             stored: std::time::Instant::now(),
                         },
                     );
                 }
-                return Ok(body);
+                return Some(body);
             }
         }
     }
-    let body = fetch_venue_json(url.clone()).await?;
+    None
+}
+
+fn kline_store(url: &str, body: &str) {
+    let cache = KLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 4096 {
             guard.clear();
         }
         guard.insert(
-            url,
+            url.to_string(),
             CachedKline {
-                body: body.clone(),
+                body: body.to_string(),
                 stored: std::time::Instant::now(),
             },
         );
     }
+    let path = kline_cache_path(url);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -3517,11 +3624,62 @@ async fn fetch_klines(query: KlineQuery) -> Result<String, String> {
     if std::fs::write(&tmp, body.as_bytes()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+fn ticker_cached(url: &str) -> Option<String> {
+    let cache = TICKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache.lock().ok()?;
+    let entry = guard.get(url)?;
+    (entry.stored.elapsed() < TICKER_TTL).then(|| entry.body.clone())
+}
+
+fn ticker_store(url: &str, body: &str) {
+    let cache = TICKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 2048 {
+            guard.clear();
+        }
+        guard.insert(
+            url.to_string(),
+            CachedTicker {
+                body: body.to_string(),
+                stored: std::time::Instant::now(),
+            },
+        );
+    }
+}
+
+/// Fetch one klines page, from memory/disk cache when fresh. Blocking `ureq`
+/// runs on a blocking thread so the async accept loop never stalls.
+async fn fetch_klines(query: KlineQuery) -> Result<String, String> {
+    let url = kline_url(&query);
+    let ttl = kline_ttl(&query, unix_now_ms());
+    if let Some(body) = kline_cached(&url, ttl) {
+        return Ok(body);
+    }
+    let lock = url_lock(&url);
+    let _guard = lock.lock().await;
+    if let Some(body) = kline_cached(&url, ttl) {
+        return Ok(body);
+    }
+    let body = fetch_venue_json(url.clone()).await?;
+    kline_store(&url, &body);
     Ok(body)
 }
 
 async fn fetch_ticker(query: TickerQuery) -> Result<String, String> {
-    fetch_venue_json(ticker_url(&query)).await
+    let url = ticker_url(&query);
+    if let Some(body) = ticker_cached(&url) {
+        return Ok(body);
+    }
+    let lock = url_lock(&url);
+    let _guard = lock.lock().await;
+    if let Some(body) = ticker_cached(&url) {
+        return Ok(body);
+    }
+    let body = fetch_venue_json(url.clone()).await?;
+    ticker_store(&url, &body);
+    Ok(body)
 }
 
 /// GET a venue URL on a blocking thread so the async accept loop never stalls.
@@ -3561,6 +3719,67 @@ fn http_response(status: u16, reason: &str, body: &str) -> String {
          \r\n\
          {body}",
         body.len()
+    )
+}
+
+/// Gzip one API body. Used only when the client advertised gzip and the body
+/// is big enough for compression to be worth the CPU.
+fn gzip_body(body: &[u8]) -> Option<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(body).ok()?;
+    encoder.finish().ok()
+}
+
+/// Arbitrary content-type response with optional gzip encoding. Static files
+/// keep their pre-compressed path; API answers (klines, diary snapshots,
+/// leaderboard) are compressed here, which cuts VPS egress several-fold.
+fn http_encoded_response(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    cache: &str,
+    accept_encoding: &str,
+) -> Vec<u8> {
+    let compressed = if body.len() >= 512 && encoding_quality(accept_encoding, "gzip") > 0.0 {
+        gzip_body(body)
+    } else {
+        None
+    };
+    let (payload, encoding) = match compressed {
+        Some(bytes) => (bytes, Some("gzip")),
+        None => (body.to_vec(), None),
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: {cache}\r\n\
+         Vary: Accept-Encoding\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n",
+        payload.len()
+    );
+    if let Some(encoding) = encoding {
+        head.push_str(&format!("Content-Encoding: {encoding}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn http_json_encoded(status: u16, reason: &str, body: &str, accept_encoding: &str) -> Vec<u8> {
+    http_encoded_response(
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        "no-store",
+        accept_encoding,
     )
 }
 
@@ -3851,14 +4070,19 @@ fn bad_request(message: &str) -> Vec<u8> {
 
 /// Venue payload passed through untouched (the browser parses it with the same
 /// code as a direct response) or a 502 naming the venue error.
-fn venue_reply(result: Result<String, String>) -> Vec<u8> {
+fn venue_reply(
+    result: Result<String, String>,
+    accept_encoding: &str,
+    cache_control: &str,
+) -> Vec<u8> {
     match result {
-        Ok(body) => http_file_response(
+        Ok(body) => http_encoded_response(
             200,
             "OK",
             "application/json; charset=utf-8",
             body.as_bytes(),
-            "no-store",
+            cache_control,
+            accept_encoding,
         ),
         Err(message) => {
             let body = serde_json::to_string(&json!({ "error": message })).unwrap_or_default();
@@ -4087,8 +4311,47 @@ async fn serve_trader_stream(
 ) {
     use tokio::io::AsyncWriteExt;
     // Subscribe BEFORE asking for the snapshot so a change in between is not
-    // lost; a duplicate frame is harmless.
+    // lost; a duplicate frame is harmless (and filtered by `last_sent`).
     let mut rx = diary_tx.subscribe();
+    // Resolve the initial snapshot before sending SSE headers: an unknown nick
+    // must answer a real HTTP 404 so the page can distinguish "offline" from
+    // a dropped connection (and never reconnect forever on a dead link).
+    let (tx, reply_rx) = oneshot::channel::<Value>();
+    if jobs_tx
+        .send(EngineJob::Diary {
+            nick: nick.clone(),
+            reply: tx,
+        })
+        .is_err()
+    {
+        let _ = stream
+            .write_all(
+                http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}")
+                    .as_bytes(),
+            )
+            .await;
+        return;
+    }
+    let initial = match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+        Ok(Ok(value)) => value,
+        _ => {
+            let _ = stream
+                .write_all(
+                    http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}")
+                        .as_bytes(),
+                )
+                .await;
+            return;
+        }
+    };
+    if initial.get("error").is_some() {
+        let body = serde_json::to_string(&initial).unwrap_or_default();
+        let _ = stream
+            .write_all(http_response(404, "Not Found", &body).as_bytes())
+            .await;
+        return;
+    }
+    let initial_body = serde_json::to_string(&initial).unwrap_or_default();
     let head = "HTTP/1.1 200 OK\r\n\
                 Content-Type: text/event-stream; charset=utf-8\r\n\
                 Cache-Control: no-cache, no-transform\r\n\
@@ -4099,28 +4362,15 @@ async fn serve_trader_stream(
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
     }
-    let (tx, reply_rx) = oneshot::channel::<Value>();
-    if jobs_tx
-        .send(EngineJob::Diary {
-            nick: nick.clone(),
-            reply: tx,
-        })
-        .is_ok()
+    if stream
+        .write_all(format!("data: {initial_body}\n\n").as_bytes())
+        .await
+        .is_err()
     {
-        if let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
-            if value.get("error").is_none() {
-                let body = serde_json::to_string(&value).unwrap_or_default();
-                if stream
-                    .write_all(format!("data: {body}\n\n").as_bytes())
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let _ = stream.flush().await;
-            }
-        }
+        return;
     }
+    let _ = stream.flush().await;
+    let mut last_sent = initial_body;
     let mut ping = tokio::time::interval(Duration::from_secs(15));
     ping.tick().await; // consume the immediate first tick
     loop {
@@ -4131,7 +4381,7 @@ async fn serve_trader_stream(
                         .ok()
                         .and_then(|value| value["nick"].as_str().map(|n| n == nick))
                         .unwrap_or(false);
-                    if !matches {
+                    if !matches || body == last_sent {
                         continue;
                     }
                     if stream
@@ -4144,6 +4394,7 @@ async fn serve_trader_stream(
                     if stream.flush().await.is_err() {
                         break;
                     }
+                    last_sent = body;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -4214,13 +4465,14 @@ async fn handle_http_request(
 
     // 404 semantics: the diary reply carries `error` when the nick is unknown
     // (the trader went offline) — surface it as a real HTTP 404.
-    let json_reply = |v: &Value| -> String {
+    let json_reply = |v: &Value| -> Vec<u8> {
         let status = if v.get("error").is_some() { 404 } else { 200 };
         let reason = if status == 404 { "Not Found" } else { "OK" };
-        http_response(
+        http_json_encoded(
             status,
             reason,
             &serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+            &accept_encoding,
         )
     };
 
@@ -4233,7 +4485,7 @@ async fn handle_http_request(
         )
         .await
         {
-            Ok(v) => json_reply(&v).into_bytes(),
+            Ok(v) => json_reply(&v),
             Err(()) => {
                 http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}").into_bytes()
             }
@@ -4250,7 +4502,7 @@ async fn handle_http_request(
             )
             .await
             {
-                Ok(v) => json_reply(&v).into_bytes(),
+                Ok(v) => json_reply(&v),
                 Err(()) => {
                     http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}")
                         .into_bytes()
@@ -4267,12 +4519,12 @@ async fn handle_http_request(
                 "nick": nick,
                 "items": items,
             });
-            http_response(
+            http_json_encoded(
                 200,
                 "OK",
                 &serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+                &accept_encoding,
             )
-            .into_bytes()
         }
         HttpRoute::DiaryAnnotationsPost(nick) => {
             if body_truncated {
@@ -4298,13 +4550,13 @@ async fn handle_http_request(
                                     "nick": nick,
                                     "items": items,
                                 });
-                                http_response(
+                                http_json_encoded(
                                     200,
                                     "OK",
                                     &serde_json::to_string(&payload)
                                         .unwrap_or_else(|_| "{}".into()),
+                                    &accept_encoding,
                                 )
-                                .into_bytes()
                             }
                             Err(error) => {
                                 let status = error.status();
@@ -4333,11 +4585,18 @@ async fn handle_http_request(
         }
         HttpRoute::NotFound => http_response(404, "Not Found", "{\"error\":\"not found\"}").into_bytes(),
         HttpRoute::Klines(query) => match parse_kline_query(&query) {
-            Ok(query) => venue_reply(fetch_klines(query).await),
+            Ok(query) => {
+                let cache = kline_cache_control(&query);
+                venue_reply(fetch_klines(query).await, &accept_encoding, cache)
+            }
             Err(message) => bad_request(&message),
         },
         HttpRoute::Ticker(query) => match parse_ticker_query(&query) {
-            Ok(query) => venue_reply(fetch_ticker(query).await),
+            Ok(query) => venue_reply(
+                fetch_ticker(query).await,
+                &accept_encoding,
+                "public, max-age=300",
+            ),
             Err(message) => bad_request(&message),
         },
         HttpRoute::MethodNotAllowed => {
@@ -6459,5 +6718,107 @@ mod tests {
         assert_eq!(value["type"], "diary");
         assert_eq!(value["nick"], "Стрим");
         assert_eq!(value["trades"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn diary_delta_patches_only_dynamic_fields() {
+        let prev = json!({
+            "type": "diary",
+            "nick": "A",
+            "trades": [{"symbol": "BTC/USDT", "pnl": 1.0}],
+            "positions": [{"symbol": "BTC/USDT", "mark_price": 100.0}],
+            "stats": {"total_trades": 1},
+            "equity": 1000.0,
+            "drawings": [],
+        });
+        assert!(matches!(diary_delta(&prev, &prev), DiaryDelta::Unchanged));
+
+        let mut moved = prev.clone();
+        moved["positions"][0]["mark_price"] = json!(101.5);
+        moved["equity"] = json!(1001.5);
+        match diary_delta(&prev, &moved) {
+            DiaryDelta::Patch(patch) => {
+                assert_eq!(patch["type"], "diary_patch");
+                assert_eq!(patch["nick"], "A");
+                assert_eq!(patch["positions"][0]["mark_price"], 101.5);
+                assert_eq!(patch["equity"], 1001.5);
+                assert!(patch.get("trades").is_none());
+                assert!(patch.get("drawings").is_none());
+            }
+            _ => panic!("expected a compact patch"),
+        }
+
+        let mut traded = moved.clone();
+        traded["trades"] = json!([{"symbol": "BTC/USDT", "pnl": 2.0}]);
+        assert!(matches!(diary_delta(&prev, &traded), DiaryDelta::Full));
+    }
+
+    #[test]
+    fn api_json_is_gzipped_only_when_asked_and_large() {
+        use std::io::Read;
+        let body = format!("{{\"data\":\"{}\"}}", "x".repeat(2000));
+        let gzip = http_encoded_response(
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+            "public, max-age=120",
+            "gzip, deflate",
+        );
+        let split = gzip
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("headers end");
+        let head = String::from_utf8_lossy(&gzip[..split]).into_owned();
+        assert!(head.contains("Content-Encoding: gzip"));
+        assert!(head.contains("Vary: Accept-Encoding\r\n"));
+        assert!(head.contains("Cache-Control: public, max-age=120\r\n"));
+        assert!(gzip.len() < body.len(), "compressed reply must be smaller");
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&gzip[split + 4..])
+            .read_to_string(&mut decoded)
+            .expect("valid gzip");
+        assert_eq!(decoded, body);
+
+        let plain = http_encoded_response(
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+            "no-store",
+            "identity",
+        );
+        let head = String::from_utf8_lossy(&plain[..plain.windows(4).position(|w| w == b"\r\n\r\n").unwrap()]).into_owned();
+        assert!(!head.contains("Content-Encoding:"));
+        assert!(plain.ends_with(body.as_bytes()));
+
+        let small = http_encoded_response(
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            b"{\"ok\":true}",
+            "no-store",
+            "gzip",
+        );
+        let head = String::from_utf8_lossy(&small[..small.windows(4).position(|w| w == b"\r\n\r\n").unwrap()]).into_owned();
+        assert!(!head.contains("Content-Encoding:"));
+    }
+
+    #[test]
+    fn kline_browser_cache_matches_server_ttl() {
+        let old = KlineQuery {
+            venue: Venue::Binance,
+            symbol: "BTC/USDT".into(),
+            start_ms: 1,
+            end_ms: 2,
+            limit: 1000,
+            swap: false,
+        };
+        assert!(kline_cache_control(&old).contains("immutable"));
+        let recent = KlineQuery {
+            end_ms: unix_now_ms(),
+            ..old
+        };
+        assert_eq!(kline_cache_control(&recent), "public, max-age=120");
     }
 }
