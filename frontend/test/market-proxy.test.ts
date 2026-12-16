@@ -375,6 +375,52 @@ describe("market fallback proxy", () => {
     );
   });
 
+  it("prefers the server's shared cache when asked, without touching the venue", async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      assert.ok(url.startsWith(`${ORIGIN}/api/market/klines?`));
+      return new Response(binancePage(1), { status: 200 });
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "binance",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+      preferProxy: true,
+    });
+
+    assert.equal(rows.length, 1);
+    assert.equal(calls.length, 1);
+  });
+
+  it("falls back to the venue directly when the preferred server path is down", async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.startsWith(`${ORIGIN}/api/market/klines?`)) {
+        throw new TypeError("server offline");
+      }
+      assert.ok(url.startsWith("https://data-api.binance.vision/")
+        || url.startsWith("https://api.binance.com/"));
+      return new Response(binancePage(1), { status: 200 });
+    }) as typeof fetch;
+
+    const rows = await downloadBars({
+      exchange: "binance",
+      symbol: "BTC/USDT",
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_300_000,
+      preferProxy: true,
+    });
+
+    assert.equal(rows.length, 1);
+    assert.ok(calls.length >= 2);
+    assert.ok(calls[0].startsWith(`${ORIGIN}/api/market/klines?`));
+    assert.ok(calls.slice(1).some((url) => url.startsWith("https://")));
+  });
+
   it("fetches a watchlist quote through the server too", async () => {
     assert.equal(
       proxyTickerUrl(ORIGIN, { exchange: "bybit", symbol: "ETH/USDT" }),

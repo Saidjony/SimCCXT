@@ -157,6 +157,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const [overview, setOverview] = useState(false);
   /** Candles are being (re)loaded: the chart should say so, not "no bars". */
   const [chartLoading, setChartLoading] = useState(false);
+  /** A successful snapshot exists; gates the realtime stream. */
+  const hasDiary = !error && diary !== null;
 
   // Shared notes/levels on completed trades. Shown immediately from the local
   // cache, then reconciled with the server copy (which every visitor shares).
@@ -167,6 +169,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   const annotationsRef = useRef<DiaryAnnotation[]>(annotations);
   const nickRef = useRef(nick);
   nickRef.current = nick;
+  const fallbackAnchorRef = useRef(Date.now());
   const tempSeqRef = useRef(0);
   const moveSeqRef = useRef(new Map<string, number>());
   const [annotOpen, setAnnotOpen] = useState(false);
@@ -560,6 +563,34 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     };
   }, [nick]);
 
+  // Realtime diary: the server keeps an SSE stream open and sends a fresh
+  // snapshot whenever the trader's trades, open position or drawings change.
+  // Only opened once the diary exists (a 404 must not reconnect forever) and
+  // never for the browser's own local diary.
+  useEffect(() => {
+    if (!hasDiary) return;
+    if (buildLocalDiary(nick)) return;
+    if (typeof EventSource === "undefined") return;
+    const source = new EventSource(
+      `${apiUrl()}/api/trader/${encodeURIComponent(nick)}/stream`,
+    );
+    source.onmessage = (event) => {
+      try {
+        const data = JSON.parse(String(event.data)) as DiaryData;
+        if (data && data.type === "diary" && data.nick === nick && !data.error) {
+          setDiary(data);
+          setError("");
+          setLoading(false);
+        }
+      } catch {
+        // Malformed frame: ignore it, EventSource keeps the connection alive.
+      }
+    };
+    return () => source.close();
+    // `hasDiary` flips false→true once; later snapshots keep it true and must
+    // not reopen the stream.
+  }, [nick, hasDiary]);
+
   // Candles around the trades of the active symbol — not the whole replay
   // window. The chart only has to explain what the trader did. The overview
   // button deliberately loads the whole session window instead.
@@ -579,6 +610,46 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return chartWindows(trades, positions, activeSymbol, pad);
   }, [diary, trades, positions, activeSymbol, overview]);
 
+  // Stable identity of what the candle loader needs. A realtime diary update
+  // replaces `diary`, `trades` and `positions` every second; keying the loader
+  // on the bar windows (not on those object identities) keeps the chart from
+  // clearing and re-requesting candles on every heartbeat.
+  const candlePlan = useMemo(() => {
+    if (!diary || !activeSymbol) return null;
+    const timeframe = diaryChartTimeframe(diary.timeframe, overview);
+    const venue = (diary.exchange ?? "binance") as ExchangeId;
+    const sessionVenue = EXCHANGE_IDS.includes(venue) ? venue : "binance";
+    // Prefer the venue already learned for this symbol (it may not be the
+    // session's venue, e.g. a restored IDOL/USDT trade on BingX).
+    const target = rememberedVenue(activeSymbol) ?? sessionVenue;
+    // No trades on this symbol: one small window at the reveal point instead
+    // of the session's whole history.
+    const anchor =
+      diary.range?.reveal_start_ms ??
+      diary.range?.start_ms ??
+      fallbackAnchorRef.current;
+    const plan =
+      windows.length > 0
+        ? windows
+        : [{ start_ms: anchor - 6 * 3_600_000, end_ms: anchor + 6 * 3_600_000 }];
+    const key = [
+      activeSymbol,
+      timeframe,
+      target,
+      plan.map((window) => `${window.start_ms}:${window.end_ms}`).join(","),
+    ].join("|");
+    return { symbol: activeSymbol, timeframe, target, plan, key };
+  }, [
+    diary?.timeframe,
+    diary?.exchange,
+    diary?.range?.start_ms,
+    diary?.range?.reveal_start_ms,
+    diary?.range?.end_ms,
+    activeSymbol,
+    windows,
+    overview,
+  ]);
+
   // The server may serve a window shorter than asked (its cache holds a recent
   // tail). Markers outside it cannot be drawn — say which ones, rather than
   // leaving the trader looking at a chart that looks like they never traded.
@@ -590,35 +661,29 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     ? `Часть входов и выходов (${offscreen.outside} из ${offscreen.total}) лежит вне загруженных свечей — ` +
       `график покрывает ${fmtChartTime(offscreen.from)} … ${fmtChartTime(offscreen.to)}`
     : "";
+  // Candles are loaded from the browser cache first; the server's shared
+  // kline cache is preferred so each page is fetched from the venue once for
+  // all diary viewers. Keyed on `candlePlan.key`: realtime diary updates with
+  // the same windows touch no network at all.
+  const loadedSymbolRef = useRef("");
   useEffect(() => {
-    if (!diary || !activeSymbol) return;
+    const plan = candlePlan;
+    if (!plan) return;
     let alive = true;
     setCandleError("");
-    setCandles([]);
+    if (loadedSymbolRef.current !== plan.symbol) {
+      loadedSymbolRef.current = plan.symbol;
+      setCandles([]);
+    }
     setChartLoading(true);
-    // Candles for the diary chart come from THIS browser, not from our server:
-    // 5m from the venue. A single trade is best read on 5m (the diary's entry
-    // and exit bars), while the whole-session overview may stay at the
-    // session's own timeframe. The server only told us which
-    // symbol/timeframe/range the trader replayed.
-    const timeframe = diaryChartTimeframe(diary.timeframe, overview);
-    const venue = (diary.exchange ?? "binance") as ExchangeId;
-    const sessionVenue = EXCHANGE_IDS.includes(venue) ? venue : "binance";
-    // Prefer the venue already learned for this symbol (it may not be the
-    // session's venue, e.g. a restored IDOL/USDT trade on BingX).
-    const target = rememberedVenue(activeSymbol) ?? sessionVenue;
-    // No trades on this symbol: one small window at the reveal point instead
-    // of the session's whole history.
-    const anchor =
-      diary.range?.reveal_start_ms ?? diary.range?.start_ms ?? Date.now();
-    const plan =
-      windows.length > 0
-        ? windows
-        : [{ start_ms: anchor - 6 * 3_600_000, end_ms: anchor + 6 * 3_600_000 }];
     const load = async (): Promise<CandleRow[]> => {
       const collectBase = async (venue: ExchangeId): Promise<CandleRow[]> => {
         const groups = await Promise.allSettled(
-          plan.map((w) => loadBaseBars(venue, activeSymbol, w.start_ms, w.end_ms)),
+          plan.plan.map((w) =>
+            loadBaseBars(venue, plan.symbol, w.start_ms, w.end_ms, {
+              preferProxy: true,
+            }),
+          ),
         );
         const byTime = new Map<number, CandleRow>();
         for (const group of groups) {
@@ -631,23 +696,23 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
       // history can hold trades of another symbol that lives elsewhere (e.g.
       // IDOL/USDT only exists on BingX). When the session venue has no bars
       // for this symbol, find the venue that lists it and load from there.
-      let base = await collectBase(target);
+      let base = await collectBase(plan.target);
       if (base.length === 0) {
-        const resolved = await resolveExchange(activeSymbol, target);
-        if (resolved && resolved !== target) {
-          rememberVenue(activeSymbol, resolved);
+        const resolved = await resolveExchange(plan.symbol, plan.target);
+        if (resolved && resolved !== plan.target) {
+          rememberVenue(plan.symbol, resolved);
           base = await collectBase(resolved);
         }
       }
       if (base.length === 0) {
-        throw new Error(`нет свечей ${activeSymbol} за этот период`);
+        throw new Error(`нет свечей ${plan.symbol} за этот период`);
       }
-      return aggregateCandles(base, timeframe);
+      return aggregateCandles(base, plan.timeframe);
     };
     void load()
       .then((rows) => {
         if (!alive) return;
-        if (rows.length === 0) setCandleError(`нет свечей ${activeSymbol} за этот период`);
+        if (rows.length === 0) setCandleError(`нет свечей ${plan.symbol} за этот период`);
         else setCandles(rows);
       })
       .catch((e: unknown) => {
@@ -659,7 +724,9 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [diary, activeSymbol, windows, overview]);
+    // `candlePlan.key` pins every input the loader reads from `plan`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candlePlan?.key]);
 
   /** Arm a chart tool; the next click places the note/level at that point. */
   const armAnnotationTool = (tool: "note" | "level"): void => {

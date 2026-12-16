@@ -70,6 +70,13 @@ export interface SeriesRequest {
   startMs: number;
   endMs: number;
   signal?: AbortSignal;
+  /**
+   * Ask our server first instead of the venue. The server caches each page,
+   * so a shared diary is downloaded from the exchange once and served from
+   * cache to every viewer; if the server is unreachable the browser falls back
+   * to the direct venue request.
+   */
+  preferProxy?: boolean;
 }
 
 function venueSymbol(symbol: string): { base: string; quote: string; pair: string } {
@@ -455,9 +462,34 @@ async function downloadBarsFrom(
   const byTime = new Map<number, CandleRow>();
   let requests = 0;
 
+  const proxyPage = (pageStart: number, pageEnd: number, limit: number): string =>
+    proxyKlineUrl(apiUrl(), {
+      exchange,
+      symbol,
+      startMs: pageStart,
+      endMs: pageEnd,
+      limit,
+      market: bingxMarket,
+    });
+
   /** One page, direct (both Binance hosts) and through our server if blocked. */
   const loadPage = async (pageStart: number, pageEnd: number, limit: number): Promise<unknown> => {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    // Diary charts prefer the server's shared cache: a page is downloaded from
+    // the venue once and reused by every viewer.
+    if (request.preferProxy) {
+      try {
+        return await fetchJson(proxyPage(pageStart, pageEnd, limit), signal);
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") throw error;
+        if (isRateLimit(error)) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new RateLimitedError(`${exchange}: rate limited (${message})`);
+        }
+        if (error instanceof VenueError && error.reachable) throw error;
+        // Server/upstream is down: try the venue directly below.
+      }
+    }
     try {
       return await fetchDirect(
         exchange,
@@ -477,16 +509,8 @@ async function downloadBarsFrom(
       if (error instanceof VenueError && error.reachable) throw error;
       // The venue is unreachable from THIS network (region block, proxy,
       // CORS). Our server usually still sees it — ask it for this one page.
-      const proxied = proxyKlineUrl(apiUrl(), {
-        exchange,
-        symbol,
-        startMs: pageStart,
-        endMs: pageEnd,
-        limit,
-        market: bingxMarket,
-      });
       try {
-        const body = await fetchJson(proxied, signal);
+        const body = await fetchJson(proxyPage(pageStart, pageEnd, limit), signal);
         console.info(
           `[market] ${exchange} недоступна напрямую (${message}) — страница через сервер`,
         );

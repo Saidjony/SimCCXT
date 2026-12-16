@@ -831,6 +831,14 @@ struct Engine {
     last_board_push: std::time::Instant,
     /// A participant's row changed; push as soon as the 1 Hz budget allows.
     board_pending: bool,
+    /// HTTP diary streams subscribe here. The engine pushes a full diary
+    /// snapshot for a nick when its ledger/positions/drawings change; the SSE
+    /// handlers filter by nick, so idle hearts cost nothing.
+    diary_tx: Option<broadcast::Sender<String>>,
+    /// Nicks whose diary changed since the last push.
+    diary_dirty: HashSet<String>,
+    /// Per-nick throttle so a playing session cannot rebuild the diary 10×/s.
+    diary_last_push: HashMap<String, std::time::Instant>,
 }
 
 /// A session kept alive after its socket closed, waiting for the tab to
@@ -1181,12 +1189,70 @@ impl Engine {
             jobs: None,
             last_board_push: std::time::Instant::now(),
             board_pending: false,
+            diary_tx: None,
+            diary_dirty: HashSet::new(),
+            diary_last_push: HashMap::new(),
         }
     }
 
     fn with_net(mut self, allow_net: bool) -> Self {
         self.allow_net = allow_net;
         self
+    }
+
+    fn with_diary_updates(mut self, tx: broadcast::Sender<String>) -> Self {
+        self.diary_tx = Some(tx);
+        self
+    }
+
+    /// Schedule a diary snapshot push for `nick` (coalesced and throttled).
+    fn mark_diary_dirty(&mut self, nick: &str) {
+        if nick.is_empty() || self.diary_tx.is_none() {
+            return;
+        }
+        if self
+            .diary_tx
+            .as_ref()
+            .is_some_and(|tx| tx.receiver_count() > 0)
+        {
+            self.diary_dirty.insert(nick.to_string());
+        }
+    }
+
+    /// Push dirty diaries at most 4×/s per nick. Called after every job and
+    /// timer wake-up, so a change under the throttle window is not lost.
+    fn flush_diary_if_due(&mut self) {
+        if self.diary_dirty.is_empty() {
+            return;
+        }
+        let Some(tx) = self.diary_tx.clone() else {
+            self.diary_dirty.clear();
+            return;
+        };
+        if tx.receiver_count() == 0 {
+            self.diary_dirty.clear();
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due: Vec<String> = self
+            .diary_dirty
+            .iter()
+            .filter(|nick| {
+                self.diary_last_push
+                    .get(*nick)
+                    .map_or(true, |at| now.duration_since(*at) >= Duration::from_millis(250))
+            })
+            .cloned()
+            .collect();
+        for nick in due {
+            self.diary_dirty.remove(&nick);
+            self.diary_last_push.insert(nick.clone(), now);
+            let diary = self.build_diary(&nick);
+            if diary.get("error").is_none() {
+                let body = serde_json::to_string(&diary).unwrap_or_default();
+                let _ = tx.send(body);
+            }
+        }
     }
 
     /// Attach the background preloader (the only place a warm-up can run).
@@ -1521,6 +1587,14 @@ impl Engine {
                     || symbol_changed
                     || (new_unrealized - previous_unrealized).abs() > f64::EPSILON;
                 defer_board = true;
+                if board_push || clearing.is_some() {
+                    let nick = self
+                        .sessions
+                        .get(&to)
+                        .map(|s| s.nick.clone())
+                        .unwrap_or_default();
+                    self.mark_diary_dirty(&nick);
+                }
             }
             ClientCmd::DiaryMeta {
                 drawings,
@@ -1551,7 +1625,9 @@ impl Engine {
                     meta["criteria"] = serde_json::Value::Object(map);
                 }
                 s.diary_meta = meta;
+                let nick = s.nick.clone();
                 let _ = request_id;
+                self.mark_diary_dirty(&nick);
             }
             ClientCmd::Ping => {
                 evs.push(json!({ "type": "pong" }));
@@ -1600,6 +1676,7 @@ impl Engine {
             }
             ClientCmd::Login { name, request_id } => {
                 let s = self.session(to);
+                let old_nick = s.nick.clone();
                 if name.trim().is_empty() {
                     // Empty login = keep the assigned nick, just confirm it.
                     evs.push(json!({
@@ -1619,6 +1696,13 @@ impl Engine {
                     }
                 }
                 board_push = true; // a newcomer should see the current board
+                let new_nick = self.sessions.get(&to).map(|s| s.nick.clone());
+                self.mark_diary_dirty(&old_nick);
+                if let Some(nick) = new_nick {
+                    if nick != old_nick {
+                        self.mark_diary_dirty(&nick);
+                    }
+                }
             }
             ClientCmd::Challenge {
                 join,
@@ -2113,6 +2197,12 @@ impl Engine {
     }
 
     fn handle_diary(&self, nick: &str, reply: oneshot::Sender<Value>) {
+        let result = self.build_diary(nick);
+        let _ = reply.send(result);
+    }
+
+    /// Reconstruct one trader's read-only diary from the mirrored ledger.
+    fn build_diary(&self, nick: &str) -> Value {
         let mut result = json!({"type": "diary", "nick": nick, "error": "trader not found"});
         // A terminal that opened the diary in the SAME tab is parked by the
         // time the HTTP request arrives. Looking only at live sockets made the
@@ -2133,8 +2223,7 @@ impl Engine {
             .filter(|s| s.nick == nick)
             .collect();
         if candidates.is_empty() {
-            let _ = reply.send(result);
-            return;
+            return result;
         }
         let drawing_count = |s: &Session| {
             s.diary_meta
@@ -2410,7 +2499,7 @@ impl Engine {
                 },
             });
         }
-        let _ = reply.send(result);
+        result
     }
 
     fn handle_job(&mut self, job: EngineJob) {
@@ -2643,6 +2732,23 @@ impl Engine {
                 .get(id)
                 .is_some_and(|session| session.in_challenge)
         });
+        // A server-side replay changes its diary when a fill lands or a
+        // position is open (mark price moves unrealized PnL).
+        let mut diary_nicks: Vec<String> = Vec::new();
+        for (id, evs) in &emissions {
+            let changed = evs.iter().any(|event| match event["type"].as_str() {
+                Some("trade") => true,
+                Some("account_update") => event["account"]["positions"]
+                    .as_array()
+                    .is_some_and(|positions| !positions.is_empty()),
+                _ => false,
+            });
+            if changed {
+                if let Some(session) = self.sessions.get(id) {
+                    diary_nicks.push(session.nick.clone());
+                }
+            }
+        }
         for (id, evs) in emissions {
             self.send_all(id, evs);
         }
@@ -2652,6 +2758,9 @@ impl Engine {
         // session's fill arrives while paused), so no change is ever lost.
         self.board_pending |= board_dirty;
         self.flush_board_if_due();
+        for nick in diary_nicks {
+            self.mark_diary_dirty(&nick);
+        }
     }
 }
 
@@ -2854,6 +2963,7 @@ fn engine_main(
     rx: mpsc::Receiver<EngineJob>,
     jobs_tx: mpsc::Sender<EngineJob>,
     out: broadcast::Sender<String>,
+    diary_tx: broadcast::Sender<String>,
     args: Args,
 ) {
     log!(
@@ -2864,7 +2974,8 @@ fn engine_main(
     );
     let mut engine = Engine::new(out)
         .with_net(!args.offline)
-        .with_jobs(jobs_tx);
+        .with_jobs(jobs_tx)
+        .with_diary_updates(diary_tx);
 
     loop {
         match rx.recv_timeout(engine.next_timeout()) {
@@ -2879,10 +2990,12 @@ fn engine_main(
                 }
                 engine.evict_detached();
                 engine.auto_tick_all();
+                engine.flush_diary_if_due();
             }
             Err(RecvTimeoutError::Timeout) => {
                 engine.evict_detached();
                 engine.auto_tick_all();
+                engine.flush_diary_if_due();
             }
             Err(RecvTimeoutError::Disconnected) => {
                 log!("[engine] job channel closed, exiting");
@@ -2907,8 +3020,10 @@ async fn main() {
     )));
     let (jobs_tx, jobs_rx) = mpsc::channel::<EngineJob>();
     let (out_tx, _) = broadcast::channel::<String>(1024);
+    let (diary_tx, _) = broadcast::channel::<String>(128);
     let out_for_engine = out_tx.clone();
     let jobs_for_engine = jobs_tx.clone();
+    let diary_for_engine = diary_tx.clone();
     std::thread::Builder::new()
         .name("simccxt-engine".into())
         .spawn(move || {
@@ -2916,6 +3031,7 @@ async fn main() {
                 jobs_rx,
                 jobs_for_engine,
                 out_for_engine,
+                diary_for_engine,
                 args,
             )
         })
@@ -2944,6 +3060,7 @@ async fn main() {
             log!("[http] simccxt diary API alias on http://{alias_host}:{http_port}/");
             let jobs_tx_http = jobs_tx.clone();
             let notes_http = diary_notes.clone();
+            let diary_http = diary_tx.clone();
 
             // HTTP: GET /api/traders, GET /api/trader/:nick, plus the market
             // fallback the browser uses when it cannot reach a venue itself.
@@ -2958,8 +3075,9 @@ async fn main() {
                     };
                     let tx = jobs_tx_http.clone();
                     let notes = notes_http.clone();
+                    let diary = diary_http.clone();
                     tokio::spawn(async move {
-                        handle_http_request(stream, tx, None, notes).await;
+                        handle_http_request(stream, tx, None, notes, diary).await;
                     });
                 }
             });
@@ -2981,6 +3099,7 @@ async fn main() {
         let out = out_tx.clone();
         let web = web_dir.clone();
         let notes = diary_notes.clone();
+        let diary = diary_tx.clone();
         // One port, two protocols: a WebSocket handshake starts with the same
         // "GET / HTTP/1.1" as a page request, so the first bytes are PEEKED
         // (not consumed) and the socket is routed by the Upgrade header.
@@ -2988,7 +3107,7 @@ async fn main() {
             if is_websocket_request(&stream).await {
                 handle_conn(stream, addr, id, jobs, out).await;
             } else {
-                handle_http_request(stream, jobs, web, notes).await;
+                handle_http_request(stream, jobs, web, notes, diary).await;
             }
         });
     }
@@ -3012,6 +3131,10 @@ enum HttpRoute {
     Options,
     Traders,
     Trader(String),
+    /// `GET /api/trader/:nick/stream` — Server-Sent Events: an initial diary
+    /// snapshot followed by a fresh one whenever the trader's trades, positions
+    /// or drawings change, so a viewer never has to refresh by hand.
+    TraderStream(String),
     /// `GET /api/diary/:nick/annotations` — shared notes and levels on one
     /// trader's closed trades.
     DiaryAnnotations(String),
@@ -3063,6 +3186,16 @@ fn route_request(method: &str, target: &str) -> HttpRoute {
     }
     if path == "/api/market/ticker" {
         return HttpRoute::Ticker(query.to_string());
+    }
+    if let Some(raw) = path
+        .strip_prefix("/api/trader/")
+        .and_then(|rest| rest.strip_suffix("/stream"))
+    {
+        let nick = percent_decode(raw);
+        if nick.is_empty() {
+            return HttpRoute::NotFound;
+        }
+        return HttpRoute::TraderStream(nick);
     }
     if let Some(raw) = path.strip_prefix("/api/trader/") {
         let nick = percent_decode(raw);
@@ -3288,10 +3421,103 @@ fn kline_url(query: &KlineQuery) -> String {
     }
 }
 
-/// Fetch one klines page from the venue. Blocking `ureq` runs on a blocking
-/// thread so the async accept loop never stalls.
+/// A page of raw venue klines, cached so every diary viewer after the first
+/// gets the bars from this server instead of asking the exchange again.
+struct CachedKline {
+    body: String,
+    stored: std::time::Instant,
+}
+
+static KLINE_CACHE: OnceLock<Mutex<HashMap<String, CachedKline>>> = OnceLock::new();
+
+/// A window that ends inside the last hour may include the still-forming bar,
+/// so it is revalidated after two minutes. Older pages are immutable.
+fn kline_ttl(query: &KlineQuery, now_ms: i64) -> Option<Duration> {
+    if query.end_ms > now_ms - 3_600_000 {
+        Some(Duration::from_secs(120))
+    } else {
+        None
+    }
+}
+
+fn kline_cache_dir() -> PathBuf {
+    let dir = std::env::var_os("SIMCCXT_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data"));
+    dir.join("kline-cache")
+}
+
+fn kline_cache_path(url: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    kline_cache_dir().join(format!("{:016x}.json", hasher.finish()))
+}
+
+/// Fetch one klines page, from memory/disk cache when fresh. Blocking `ureq`
+/// runs on a blocking thread so the async accept loop never stalls.
 async fn fetch_klines(query: KlineQuery) -> Result<String, String> {
-    fetch_venue_json(kline_url(&query)).await
+    let url = kline_url(&query);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let ttl = kline_ttl(&query, now_ms);
+    let fresh = |stored: std::time::Instant| ttl.map_or(true, |ttl| stored.elapsed() < ttl);
+    let cache = KLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&url) {
+            if fresh(entry.stored) {
+                return Ok(entry.body.clone());
+            }
+        }
+    }
+    let path = kline_cache_path(&url);
+    let disk_fresh = match ttl {
+        None => true,
+        Some(ttl) => std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < ttl),
+    };
+    if disk_fresh {
+        if let Ok(body) = std::fs::read_to_string(&path) {
+            if !body.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(
+                        url.clone(),
+                        CachedKline {
+                            body: body.clone(),
+                            stored: std::time::Instant::now(),
+                        },
+                    );
+                }
+                return Ok(body);
+            }
+        }
+    }
+    let body = fetch_venue_json(url.clone()).await?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(
+            url,
+            CachedKline {
+                body: body.clone(),
+                stored: std::time::Instant::now(),
+            },
+        );
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    Ok(body)
 }
 
 async fn fetch_ticker(query: TickerQuery) -> Result<String, String> {
@@ -3850,11 +4076,96 @@ async fn read_http_request(
     Some((head, body, false))
 }
 
+/// Keep one HTTP connection open as a Server-Sent Events stream of a trader's
+/// diary. The first frame is the current snapshot; afterwards the engine
+/// broadcasts a fresh snapshot whenever the trader's state changes.
+async fn serve_trader_stream(
+    stream: &mut tokio::net::TcpStream,
+    nick: String,
+    jobs_tx: &std::sync::mpsc::Sender<EngineJob>,
+    diary_tx: &broadcast::Sender<String>,
+) {
+    use tokio::io::AsyncWriteExt;
+    // Subscribe BEFORE asking for the snapshot so a change in between is not
+    // lost; a duplicate frame is harmless.
+    let mut rx = diary_tx.subscribe();
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream; charset=utf-8\r\n\
+                Cache-Control: no-cache, no-transform\r\n\
+                Connection: keep-alive\r\n\
+                Access-Control-Allow-Origin: *\r\n\
+                X-Accel-Buffering: no\r\n\
+                \r\n";
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let (tx, reply_rx) = oneshot::channel::<Value>();
+    if jobs_tx
+        .send(EngineJob::Diary {
+            nick: nick.clone(),
+            reply: tx,
+        })
+        .is_ok()
+    {
+        if let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            if value.get("error").is_none() {
+                let body = serde_json::to_string(&value).unwrap_or_default();
+                if stream
+                    .write_all(format!("data: {body}\n\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+        }
+    }
+    let mut ping = tokio::time::interval(Duration::from_secs(15));
+    ping.tick().await; // consume the immediate first tick
+    loop {
+        tokio::select! {
+            received = rx.recv() => match received {
+                Ok(body) => {
+                    let matches = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|value| value["nick"].as_str().map(|n| n == nick))
+                        .unwrap_or(false);
+                    if !matches {
+                        continue;
+                    }
+                    if stream
+                        .write_all(format!("data: {body}\n\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = ping.tick() => {
+                if stream.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if stream.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_http_request(
     mut stream: tokio::net::TcpStream,
     jobs_tx: std::sync::mpsc::Sender<EngineJob>,
     web: Option<PathBuf>,
     diary_notes: Arc<Mutex<diary_notes::DiaryNotes>>,
+    diary_tx: broadcast::Sender<String>,
 ) {
     use tokio::io::AsyncWriteExt;
 
@@ -3927,6 +4238,10 @@ async fn handle_http_request(
                 http_response(503, "Service Unavailable", "{\"error\":\"engine busy\"}").into_bytes()
             }
         },
+        HttpRoute::TraderStream(nick) => {
+            serve_trader_stream(&mut stream, nick, &jobs_tx, &diary_tx).await;
+            return;
+        }
         HttpRoute::Trader(nick) => {
             match ask(
                 &jobs_tx,
@@ -5642,6 +5957,18 @@ mod tests {
             route_request("GET", "/api/trader/abc?x=1"),
             HttpRoute::Trader("abc".into())
         );
+        assert_eq!(
+            route_request("GET", "/api/trader/%D0%91%D1%8B%D0%BA/stream"),
+            HttpRoute::TraderStream("Бык".into())
+        );
+        assert_eq!(
+            route_request("GET", "/api/trader//stream"),
+            HttpRoute::NotFound
+        );
+        assert_eq!(
+            route_request("POST", "/api/trader/abc/stream"),
+            HttpRoute::MethodNotAllowed
+        );
     }
 
     #[test]
@@ -6111,5 +6438,26 @@ mod tests {
             HttpRoute::Ticker("exchange=okx&symbol=BTC%2FUSDT".into())
         );
         assert!(parse_ticker_query("exchange=binance&symbol=btc/usdt").is_err());
+    }
+
+    #[test]
+    fn diary_stream_pushes_updated_snapshot() {
+        let (tx, _rx) = broadcast::channel::<String>(64);
+        let (diary_tx, mut diary_rx) = broadcast::channel::<String>(16);
+        let mut eng = Engine::new(tx).with_diary_updates(diary_tx);
+        eng.handle_command(1, login_cmd("Стрим"));
+        let fills = json!([
+            {"id": "1_0", "orderId": "1", "timestamp": 1, "symbol": "BTC/USDT",
+             "side": "buy", "amount": 1.0, "price": 100.0},
+            {"id": "2_0", "orderId": "2", "timestamp": 2, "symbol": "BTC/USDT",
+             "side": "sell", "amount": 1.0, "price": 110.0}
+        ]);
+        eng.handle_command(1, local_sync_cmd(fills, true));
+        eng.flush_diary_if_due();
+        let raw = diary_rx.try_recv().expect("diary push after a fill");
+        let value: Value = serde_json::from_str(&raw).expect("valid diary JSON");
+        assert_eq!(value["type"], "diary");
+        assert_eq!(value["nick"], "Стрим");
+        assert_eq!(value["trades"].as_array().unwrap().len(), 1);
     }
 }

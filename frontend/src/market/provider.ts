@@ -53,6 +53,8 @@ export interface LoadOptions {
   force?: boolean;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
+  /** Fetch through the server's shared cache before asking the venue. */
+  preferProxy?: boolean;
 }
 
 interface MemoryEntry {
@@ -372,6 +374,7 @@ export async function loadBaseBars(
             startMs: missingFrom,
             endMs: missingTo,
             signal: options.signal,
+            preferProxy: options.preferProxy,
           });
         } catch (error) {
           failed = error;
@@ -402,7 +405,14 @@ export async function loadBaseBars(
     downloadsBySeries.set(key, (downloadsBySeries.get(key) ?? 0) + 1);
     const previous = memory.get(key)?.rows ?? (await readCachedBars(exchange, symbol));
     const downloaded = await downloadBars(
-      { exchange, symbol, startMs, endMs, signal: options.signal },
+      {
+        exchange,
+        symbol,
+        startMs,
+        endMs,
+        signal: options.signal,
+        preferProxy: options.preferProxy,
+      },
       options.onProgress,
     );
     let rows = mergeRows(previous, downloaded);
