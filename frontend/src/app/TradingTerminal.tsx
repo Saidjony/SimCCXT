@@ -148,6 +148,10 @@ export function TradingTerminal(): JSX.Element {
   const error = useSim((s) => s.error);
   const sessionTakenOver = useSim((s) => s.sessionTakenOver);
   const serverNick = useSim((s) => s.serverNick);
+  const localNick = useSim((s) => s.nick);
+  // Offline there is no `login_ok` echo, but the browser still knows whose
+  // diary is its own: the persisted display nick (server-assigned or custom).
+  const diaryNick = serverNick || localNick.trim();
   const symbol = useSim((s) => s.symbol);
   const timeframe = useSim((s) => s.timeframe);
   const exchange = useSim((s) => s.exchange);
@@ -261,15 +265,15 @@ export function TradingTerminal(): JSX.Element {
           </select>
         </label>
         <ConnBadge />
-        {serverNick && (
+        {diaryNick && (
           <>
-            <span className="nick-badge">вы: {serverNick}</span>
+            <span className="nick-badge">вы: {diaryNick}</span>
             {/* In place: the page-level socket, the replay worker and the
                 candle cache survive, so the diary opens without a document
                 load. Modified clicks still open a normal new tab. */}
             <a
               className="btn b-dim"
-              href={`?trader=${encodeURIComponent(serverNick)}`}
+              href={`?trader=${encodeURIComponent(diaryNick)}`}
               title="Открыть свой дневник сделок"
               onClick={(event) => {
                 if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) {
@@ -280,7 +284,7 @@ export function TradingTerminal(): JSX.Element {
                 // worker tick between the click and the effect would add a
                 // fill the review page never shows.
                 pauseLocalEngine();
-                navigateToDiary(serverNick);
+                navigateToDiary(diaryNick);
               }}
             >
               Мои сделки
