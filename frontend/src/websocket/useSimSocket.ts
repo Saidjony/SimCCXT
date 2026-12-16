@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import type { ServerMessage } from "../types/protocol";
 import { getConnection, sendSim, subscribeSim } from "./connection";
 import { getState, store } from "../state/store";
-import { isLocalEngineActive, requestLocalSync, restoreLocalHistory } from "../replay/localEngine";
+import { isLocalEngineActive, isLocalEngineInitializing, requestLocalSync, restoreLocalHistory } from "../replay/localEngine";
 
 export { nextRequestId, sendSim } from "./connection";
 
@@ -157,11 +157,39 @@ function route(m: ServerMessage): void {
   }
 }
 
+/**
+ * Start the tab's local replay engine from the browser's cached data without
+ * waiting for a server handshake. The engine and every bar live in this
+ * browser, so an offline reload can still show the last series; once the
+ * socket comes back the normal session flow adopts it.
+ */
+function bootLocalFromCache(): void {
+  if (isLocalEngineActive() || isLocalEngineInitializing()) return;
+  const state = getState();
+  const exchange = state.watchlist.find((coin) => coin.symbol === state.symbol)?.exchange
+    ?? state.exchange;
+  subscribeSim(state.symbol, state.timeframe, exchange);
+}
+
 /** Own the page-level WebSocket: connect, route messages, resubscribe. */
 export function useSimSocket(): void {
   useEffect(() => {
     const c = getConnection();
     c.attach(route);
-    return () => c.detach();
+    // Offline (or the server is down): do not sit on "connecting" forever
+    // while the local engine could already replay from OPFS/IndexedDB.
+    const onOffline = (): void => bootLocalFromCache();
+    window.addEventListener("offline", onOffline);
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      bootLocalFromCache();
+    }
+    const timer = window.setTimeout(() => {
+      if (getState().status !== "open") bootLocalFromCache();
+    }, 1200);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("offline", onOffline);
+      c.detach();
+    };
   }, []);
 }

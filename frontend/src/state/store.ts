@@ -233,6 +233,28 @@ function persistTimeframe(timeframe: Timeframe): void {
   }
 }
 
+/** Last coin shown on the main chart; keeps an offline reload on that coin. */
+const SYMBOL_KEY = "simccxt.symbol.v1";
+
+function loadSymbol(): string {
+  try {
+    const saved = window.localStorage.getItem(SYMBOL_KEY);
+    if (typeof saved === "string" && saved.trim() !== "") return saved.trim();
+  } catch {
+    // private mode: default below
+  }
+  return "BTC/USDT";
+}
+
+function persistSymbol(symbol: string): void {
+  if (!symbol) return;
+  try {
+    window.localStorage.setItem(SYMBOL_KEY, symbol);
+  } catch {
+    // keep it for this page load
+  }
+}
+
 function loadWatchlist(): CoinEntry[] {
   const fallback = loadExchange();
   try {
@@ -687,7 +709,7 @@ const initialUi = loadUi();
 let state: SimState = {
   status: "connecting",
   clientId: null,
-  symbol: "BTC/USDT",
+  symbol: loadSymbol(),
   exchange: loadExchange(),
   timeframe: loadTimeframe(),
   candles: [],
@@ -916,6 +938,7 @@ export const store = {
       selectedId: switching ? null : state.selectedId,
     });
     persistExchange(selectedExchange);
+    persistSymbol(symbol);
     persistFillHistory(mergedFills);
   },
   applyLocalUpdate(

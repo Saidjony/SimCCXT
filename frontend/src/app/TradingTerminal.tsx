@@ -20,16 +20,27 @@ function ConnBadge(): JSX.Element {
   const lastMsgAt = useSim((s) => s.lastMsgAt);
   const reconnects = useSim((s) => s.reconnects);
   const [, tick] = useState(0);
+  const [online, setOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine,
+  );
   useEffect(() => {
     const t = window.setInterval(() => tick((n) => n + 1), 5000);
-    return () => window.clearInterval(t);
+    const up = (): void => setOnline(true);
+    const down = (): void => setOnline(false);
+    window.addEventListener("online", up);
+    window.addEventListener("offline", down);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener("online", up);
+      window.removeEventListener("offline", down);
+    };
   }, []);
   const age = lastMsgAt > 0 ? Math.max(0, Math.round((Date.now() - lastMsgAt) / 1000)) : -1;
   return (
     <>
       <span className={status === "open" ? "dot on" : "dot"} />
       <span className="lbl">
-        {status === "open" ? "connected" : status + "…"}
+        {status === "open" ? "connected" : online ? status + "…" : "офлайн (кэш)"}
         {status === "open" && age >= 0 ? " · data " + age + "s ago" : ""}
         {reconnects > 0 ? " · retries " + reconnects : ""}
       </span>
