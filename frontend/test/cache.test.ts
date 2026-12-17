@@ -14,10 +14,16 @@ const DAY = 86_400_000;
 /** In-memory stand-in state, shared with the fakes that live on `globalThis`. */
 interface Harness {
   files: Map<string, ArrayBuffer>;
+  idbFiles: Map<string, ArrayBuffer>;
   manifest: Map<string, Array<{ from: number; to: number; freshUntil: number }>>;
   fetches: Array<{ symbol: string; start: number; end: number }>;
 }
-const harness: Harness = { files: new Map(), manifest: new Map(), fetches: [] };
+const harness: Harness = {
+  files: new Map(),
+  idbFiles: new Map(),
+  manifest: new Map(),
+  fetches: [],
+};
 
 function installBrowserFakes(): void {
   const g = globalThis as unknown as Record<string, unknown>;
@@ -77,15 +83,19 @@ function installBrowserFakes(): void {
   const openRequests: Array<{ onsuccess?: () => void }> = [];
   class FakeDb {
     objectStoreNames = { contains: () => true };
-    transaction(_store: string, mode: string) {
+    transaction(storeName: string, mode: string) {
+      const table = storeName === "files" ? harness.idbFiles : harness.manifest;
       const keyed = {
         get(key: string) {
           const request: Record<string, unknown> = {};
           queueMicrotask(() => {
             if (mode === "readonly") {
-              request["result"] = harness.manifest.has(key)
-                ? { key, ranges: harness.manifest.get(key) }
-                : undefined;
+              request["result"] =
+                storeName === "files"
+                  ? table.get(key)
+                  : harness.manifest.has(key)
+                    ? { key, ranges: harness.manifest.get(key) }
+                    : undefined;
               (request["onsuccess"] as () => void)?.();
             } else {
               (request["oncomplete"] as () => void)?.();
@@ -93,14 +103,27 @@ function installBrowserFakes(): void {
           });
           return request;
         },
-        put(record: { key: string; ranges: unknown }) {
-          harness.manifest.set(record.key, record.ranges as never);
+        getKey(key: string) {
+          const request: Record<string, unknown> = {};
+          queueMicrotask(() => {
+            request["result"] = table.has(key) ? key : undefined;
+            (request["onsuccess"] as () => void)?.();
+          });
+          return request;
+        },
+        put(recordOrBuffer: unknown, maybeKey?: string) {
+          if (storeName === "files") {
+            harness.idbFiles.set(String(maybeKey), recordOrBuffer as ArrayBuffer);
+          } else {
+            const record = recordOrBuffer as { key: string; ranges: unknown };
+            harness.manifest.set(record.key, record.ranges as never);
+          }
         },
         delete(key: string) {
-          harness.manifest.delete(key);
+          table.delete(key);
         },
         clear() {
-          harness.manifest.clear();
+          table.clear();
         },
         getAll() {
           const request: Record<string, unknown> = {};
@@ -130,6 +153,21 @@ function installBrowserFakes(): void {
     },
   };
 
+  // --- localStorage (provider pins the request window there) ---
+  const storage = new Map<string, string>();
+  g.localStorage = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+    clear: () => {
+      storage.clear();
+    },
+  };
+
   // --- venue ---
   g.fetch = async (url: string) => {
     const query = new URL(url).searchParams;
@@ -152,6 +190,7 @@ let provider: typeof import("../src/market/provider.ts");
 
 beforeEach(async () => {
   harness.files.clear();
+  harness.idbFiles.clear();
   harness.manifest.clear();
   harness.fetches.length = 0;
   installBrowserFakes();
@@ -165,6 +204,7 @@ afterEach(() => {
   delete g.navigator;
   delete g.indexedDB;
   delete g.fetch;
+  delete g.localStorage;
 });
 
 const WINDOW = { start: 20_000 * BAR, end: 21_700 * BAR };
@@ -188,6 +228,18 @@ describe("provider: download once", () => {
     const rows = await fresh.loadBaseBars("binance", "BTC/USDT", WINDOW.start + BAR, WINDOW.end);
     assert.equal(harness.fetches.length, first, "a reload must not re-download");
     assert.ok(rows.length > 0);
+  });
+
+  it("does not extend or re-download a recent end-now window on reload", async () => {
+    const end = Math.floor(Date.now() / BAR) * BAR;
+    const start = end - 100 * BAR;
+    for (const symbol of ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT"]) {
+      await provider.loadBaseBars("binance", symbol, start, end);
+    }
+    const before = harness.fetches.length;
+    const fresh = await import(`../src/market/provider.ts?now=${Date.now()}`);
+    await fresh.loadBaseBars("binance", "BTC/USDT", start, end);
+    assert.equal(harness.fetches.length, before, "reload must not download a tail for the same window");
   });
 
   it("never refreshes a cached window, even after its old expiry day", async () => {

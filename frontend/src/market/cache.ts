@@ -1,11 +1,15 @@
-// Browser-side candle cache: OPFS file per symbol + IndexedDB manifest.
+// Browser-side candle cache: OPFS file per symbol + IndexedDB manifest, with
+// binary series mirrored into IndexedDB when OPFS is unavailable (plain-HTTP
+// origins, browsers without OPFS).
 //
-// Why OPFS: a replay window is often hundreds of thousands of 5m bars, which is
-// far past what localStorage (5 MB strings) or a plain object in IndexedDB can
-// hold efficiently. Origin Private File System stores the bars as a compact
-// binary blob; IndexedDB keeps only a tiny manifest of WHICH ranges a file
-// covers, so the provider can answer "is this window already on disk?" without
-// reading the bars back.
+// Why OPFS first: a replay window is often hundreds of thousands of 5m bars,
+// which is far past what localStorage (5 MB strings) or a plain object in
+// IndexedDB can hold efficiently. Origin Private File System stores the bars as
+// a compact binary blob; IndexedDB keeps only a tiny manifest of WHICH ranges a
+// file covers, so the provider can answer "is this window already on disk?"
+// without reading the bars back. On an insecure origin such as
+// `http://<ip>:port`, OPFS is missing, so the same compact blob is kept in an
+// IndexedDB `files` store instead: persistence survives reloads either way.
 //
 // Everything here is per-origin and private to this browser profile: the data
 // never leaves the user's machine, and nothing is uploaded anywhere.
@@ -15,8 +19,11 @@ import type { CandleRow } from "../types/protocol.ts";
 const DB_NAME = "simccxt.market.v2";
 // v2: the manifest stores requested windows + their refresh expiry (v1 kept
 // bare covered intervals, which could never expire or be matched to a window).
-const DB_VERSION = 1;
+// Version 2 adds `files`: binary series stored in IndexedDB when OPFS is not
+// available (an insecure HTTP origin, or a browser without OPFS).
+const DB_VERSION = 2;
 const STORE = "ranges";
+const FILES = "files";
 
 /** A cached window: first/last bar requested. `freshUntil` is a legacy
  *  manifest field kept for compatibility; windows no longer expire by age. */
@@ -46,6 +53,7 @@ function openDb(): Promise<IndexedDb | null> {
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: "key" });
+      if (!db.objectStoreNames.contains(FILES)) db.createObjectStore(FILES);
     };
     request.onsuccess = () => resolve({ db: request.result });
     request.onerror = () => resolve(null);
@@ -104,9 +112,10 @@ function decode(buffer: ArrayBuffer): CandleRow[] {
 let directoryPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 
 /**
- * The OPFS root, or null where the browser has no OPFS (Firefox today). The
- * cache then degrades to memory-only for the page load — the provider still
- * works, it just re-downloads on the next visit.
+ * The OPFS root, or null where the browser has no OPFS (Firefox, or an
+ * insecure HTTP origin where `navigator.storage` is missing). The bars then
+ * live in IndexedDB instead: still persistent across reloads, just a little
+ * slower than an OPFS file.
  */
 function directoryHandle(): Promise<FileSystemDirectoryHandle | null> {
   directoryPromise ??= (async () => {
@@ -123,43 +132,123 @@ function directoryHandle(): Promise<FileSystemDirectoryHandle | null> {
   return directoryPromise;
 }
 
-async function readFile(name: string): Promise<ArrayBuffer | null> {
+async function readIdbFile(key: string): Promise<ArrayBuffer | null> {
+  const store = await db();
+  if (!store) return null;
+  return await new Promise((resolve) => {
+    const request = store.db.transaction(FILES, "readonly").objectStore(FILES).get(key);
+    request.onsuccess = () => {
+      const result = request.result as unknown;
+      resolve(result instanceof ArrayBuffer ? result : null);
+    };
+    request.onerror = () => resolve(null);
+  });
+}
+
+async function hasIdbFile(key: string): Promise<boolean> {
+  const store = await db();
+  if (!store) return false;
+  return await new Promise((resolve) => {
+    const objectStore = store.db.transaction(FILES, "readonly").objectStore(FILES);
+    const request =
+      typeof objectStore.getKey === "function"
+        ? objectStore.getKey(key)
+        : objectStore.get(key);
+    request.onsuccess = () => resolve(request.result !== undefined && request.result !== null);
+    request.onerror = () => resolve(false);
+  });
+}
+
+async function writeIdbFile(key: string, buffer: ArrayBuffer): Promise<boolean> {
+  const store = await db();
+  if (!store) return false;
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    const transaction = store.db.transaction(FILES, "readwrite");
+    transaction.objectStore(FILES).put(buffer, key);
+    transaction.oncomplete = () => finish(true);
+    transaction.onerror = () => finish(false);
+    transaction.onabort = () => finish(false);
+  });
+}
+
+async function deleteIdbRecord(storeName: string, key: string): Promise<void> {
+  const store = await db();
+  if (!store) return;
+  await new Promise<void>((resolve) => {
+    const transaction = store.db.transaction(storeName, "readwrite");
+    transaction.objectStore(storeName).delete(key);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => resolve();
+    transaction.onabort = () => resolve();
+  });
+}
+
+async function clearIdbStore(storeName: string): Promise<void> {
+  const store = await db();
+  if (!store) return;
+  await new Promise<void>((resolve) => {
+    const transaction = store.db.transaction(storeName, "readwrite");
+    transaction.objectStore(storeName).clear();
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => resolve();
+    transaction.onabort = () => resolve();
+  });
+}
+
+async function readFile(name: string, key: string): Promise<ArrayBuffer | null> {
   const directory = await directoryHandle();
-  if (!directory) return null;
-  try {
-    const handle = await directory.getFileHandle(name);
-    return await (await handle.getFile()).arrayBuffer();
-  } catch {
-    return null;
+  if (directory) {
+    try {
+      const handle = await directory.getFileHandle(name);
+      return await (await handle.getFile()).arrayBuffer();
+    } catch {
+      // Not in OPFS: maybe a previous write fell back to IndexedDB.
+    }
   }
+  return await readIdbFile(key);
 }
 
 /** Is a series file actually on disk? Manifest entries alone prove nothing. */
-async function hasFile(name: string): Promise<boolean> {
+async function hasFile(name: string, key: string): Promise<boolean> {
   const directory = await directoryHandle();
-  if (!directory) return false;
-  try {
-    await directory.getFileHandle(name);
-    return true;
-  } catch {
-    return false;
+  if (directory) {
+    try {
+      await directory.getFileHandle(name);
+      return true;
+    } catch {
+      // fall through to the IndexedDB copy
+    }
   }
+  return await hasIdbFile(key);
 }
 
-/** `false` when the bars were NOT persisted (no OPFS, quota, private mode). */
-async function writeFile(name: string, buffer: ArrayBuffer): Promise<boolean> {
+/** `false` when the bars were NOT persisted (quota, private mode, no storage). */
+async function writeFile(name: string, key: string, buffer: ArrayBuffer): Promise<boolean> {
   const directory = await directoryHandle();
-  if (!directory) return false;
-  try {
-    const handle = await directory.getFileHandle(name, { create: true });
-    const writable = await handle.createWritable();
-    await writable.write(buffer);
-    await writable.close();
-    return true;
-  } catch {
-    // Quota or private mode: the bars stay in memory for this page load.
-    return false;
+  if (directory) {
+    try {
+      const handle = await directory.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(buffer);
+      await writable.close();
+      return true;
+    } catch {
+      // Quota/private mode in OPFS: drop a stale OPFS file and try IndexedDB.
+      try {
+        await directory.removeEntry(name);
+      } catch {
+        // nothing to remove
+      }
+    }
   }
+  return await writeIdbFile(key, buffer);
 }
 
 async function readRanges(key: string): Promise<Range[]> {
@@ -209,7 +298,7 @@ function mergeRanges(ranges: Range[], added: Range): Range[] {
  */
 export async function readCachedBars(exchange: string, symbol: string): Promise<CandleRow[]> {
   try {
-    const buffer = await readFile(seriesFile(exchange, symbol));
+    const buffer = await readFile(seriesFile(exchange, symbol), seriesKey(exchange, symbol));
     if (!buffer || buffer.byteLength < BAR_BYTES) return [];
     return decode(buffer);
   } catch {
@@ -221,11 +310,11 @@ export async function readCachedBars(exchange: string, symbol: string): Promise<
  * Store the full bar set of one series and record the window it was requested
  * for, plus when that window should be refreshed.
  *
- * Returns `false` when nothing was recorded: no OPFS (an insecure origin has
- * `navigator.storage` undefined), a write failure, or `rows === null` with no
- * file on disk. Recording a window without its bars is worse than recording
- * nothing — the next page would trust the manifest, fetch only the tail, and
- * fail with "no candles between the selected dates".
+ * Returns `false` when nothing was recorded: no OPFS and no IndexedDB, a write
+ * failure, or `rows === null` with no file on disk. Recording a window without
+ * its bars is worse than recording nothing — the next page would trust the
+ * manifest, fetch only the tail, and fail with "no candles between the selected
+ * dates".
  */
 export async function writeCachedBars(
   exchange: string,
@@ -237,8 +326,8 @@ export async function writeCachedBars(
   // `rows === null`: the bars are already on disk, only record the window.
   if (rows !== null) {
     if (rows.length === 0) return false;
-    if (!(await writeFile(seriesFile(exchange, symbol), encode(rows)))) return false;
-  } else if (!(await hasFile(seriesFile(exchange, symbol)))) {
+    if (!(await writeFile(seriesFile(exchange, symbol), key, encode(rows)))) return false;
+  } else if (!(await hasFile(seriesFile(exchange, symbol), key))) {
     return false;
   }
   const ranges = await readRanges(key);
@@ -253,8 +342,9 @@ export async function isRangeCached(
   startMs: number,
   endMs: number,
 ): Promise<boolean> {
-  if (!(await hasFile(seriesFile(exchange, symbol)))) return false;
-  const ranges = await readRanges(seriesKey(exchange, symbol));
+  const key = seriesKey(exchange, symbol);
+  if (!(await hasFile(seriesFile(exchange, symbol), key))) return false;
+  const ranges = await readRanges(key);
   return ranges.some((range) => range.from <= startMs && range.to >= endMs);
 }
 
@@ -295,21 +385,17 @@ export async function cachedWindows(
  */
 export async function clearCachedBars(exchange?: string, symbol?: string): Promise<void> {
   const directory = await directoryHandle();
-  if (directory && exchange !== undefined && symbol !== undefined) {
-    try {
-      await directory.removeEntry(seriesFile(exchange, symbol));
-    } catch {
-      // nothing cached for it: fine
+  if (exchange !== undefined && symbol !== undefined) {
+    const key = seriesKey(exchange, symbol);
+    if (directory) {
+      try {
+        await directory.removeEntry(seriesFile(exchange, symbol));
+      } catch {
+        // nothing cached for it: fine
+      }
     }
-    const store = await db();
-    if (store) {
-      await new Promise<void>((resolve) => {
-        const transaction = store.db.transaction(STORE, "readwrite");
-        transaction.objectStore(STORE).delete(seriesKey(exchange, symbol));
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => resolve();
-      });
-    }
+    await deleteIdbRecord(FILES, key);
+    await deleteIdbRecord(STORE, key);
     return;
   }
   // No series given: drop everything (test/dev reset only).
@@ -329,13 +415,6 @@ export async function clearCachedBars(exchange?: string, symbol?: string): Promi
       // ignore: nothing cached
     }
   }
-  const store = await db();
-  if (store) {
-    await new Promise<void>((resolve) => {
-      const transaction = store.db.transaction(STORE, "readwrite");
-      transaction.objectStore(STORE).clear();
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => resolve();
-    });
-  }
+  await clearIdbStore(FILES);
+  await clearIdbStore(STORE);
 }

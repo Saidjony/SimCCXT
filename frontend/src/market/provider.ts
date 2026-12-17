@@ -177,61 +177,17 @@ export function mergeRows(a: readonly CandleRow[], b: readonly CandleRow[]): Can
   return out;
 }
 
-/** Extra bars a default ("ends NOW") window gets on each side. */
+/** Extra bars a default ("ends NOW") window gets past its end. */
 const NOW_PAD_BARS = 8;
 
 /**
  * Whether a window's end is "now" rather than a date the user typed: the site's
  * default window ends at `Date.now()`, a few seconds before the next page load
- * computes it again.
+ * computes it again. The default range is also pinned in localStorage, so this
+ * fixed pad covers a slightly moved end without ever growing between loads.
  */
 function endsAtNow(endMs: number, now: number): boolean {
   return endMs > now - 6 * 3_600_000;
-}
-
-/** The last end date a window was downloaded for (a date the user can type). */
-const END_KEY = "simccxt.request-end.v1";
-
-function sameEnd(endMs: number, now: number): boolean {
-  try {
-    const raw = localStorage.getItem(END_KEY);
-    if (raw === null) return endsAtNow(endMs, now);
-    return Math.abs(Number(raw) - Math.floor(endMs / BAR_MS) * BAR_MS) <= BAR_MS;
-  } catch {
-    return endsAtNow(endMs, now);
-  }
-}
-
-function rememberEnd(endMs: number): void {
-  try {
-    localStorage.setItem(END_KEY, String(Math.floor(endMs / BAR_MS) * BAR_MS));
-  } catch {
-    // storage unavailable: the inference above still applies this page
-  }
-}
-
-/** The default window is pinned by this bar offset, so repeated loads match. */
-const REQUEST_KEY = "simccxt.request-window.v1";
-
-function rememberedShift(): number {
-  try {
-    const raw = localStorage.getItem(REQUEST_KEY);
-    if (raw !== null) {
-      const value = Number(raw);
-      if (Number.isFinite(value)) return value;
-    }
-  } catch {
-    // storage unavailable: fall back to no shift
-  }
-  return 1;
-}
-
-function rememberShift(shift: number): void {
-  try {
-    localStorage.setItem(REQUEST_KEY, String(shift));
-  } catch {
-    // storage unavailable: the shift stays for this page only
-  }
 }
 
 /** Whether the in-memory series covers the requested bar window. */
@@ -286,11 +242,10 @@ export async function loadBaseBars(
   if (!(startMs < endMs)) return [];
   const key = keyOf(exchange, symbol);
   const nowAtRequest = Date.now();
-  // Pad the request itself when it ends "now": the next load computes a bar or
-  // two later, and would otherwise ask for a window the cache does not cover.
-  // "Same window" is judged against the END DATE the user asked for: a typed
-  // date is stable, while the default end is `Date.now()` and moves every load.
-  const shift = sameEnd(endMs, nowAtRequest) ? Math.max(0, rememberedShift()) * BAR_MS : 0;
+  // Pad a window that ends "now" by a FIXED amount: a typed date is stable and
+  // gets no padding, while the default end is `Date.now()` and can move by a
+  // bar between loads. The old growing shift extended every reload's tail.
+  const shift = endsAtNow(endMs, nowAtRequest) ? NOW_PAD_BARS * BAR_MS : 0;
   const { from: rawFrom, to: rawTo } = barRange(startMs, endMs);
   const from = rawFrom;
   const to = rawTo + shift;
@@ -388,7 +343,6 @@ export async function loadBaseBars(
           // retry on the next load instead of failing the chart.
           rememberWindow(key, base);
         } else {
-          rememberEnd(endMs);
           const record: CachedRange =
             side === "head"
               ? { from, to: base.to, freshUntil: FRESH_FOREVER }
@@ -419,8 +373,6 @@ export async function loadBaseBars(
     if (rows.length > MEMORY_LIMIT) rows = rows.slice(rows.length - MEMORY_LIMIT);
     memory.set(key, { exchange, symbol, rows });
     const record: CachedRange = { from: from - PAD_MS, to: to + PAD_MS, freshUntil: FRESH_FOREVER };
-    rememberEnd(endMs);
-    if (shift > 0) rememberShift(Math.ceil(shift / BAR_MS) + 1);
     await recordWindow(key, exchange, symbol, record);
     await writeCachedBars(exchange, symbol, rows, record);
     return windowOf(rows, startMs, endMs);
