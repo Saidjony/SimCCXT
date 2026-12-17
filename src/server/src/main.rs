@@ -142,6 +142,9 @@ const REPLAY_PUSH_MS: u64 = 250;
 const MARKET_PUSH_MS: u64 = 100;
 /// Leaderboard refresh period while the replay runs (fills/joins are instant).
 const BOARD_PUSH_MS: u64 = 1_000;
+/// Diary viewers get one update per second: a mark-price patch is tiny, but
+/// 4×/s still adds up over an hour and the page cannot show more.
+const DIARY_PUSH_MS: u64 = 1_000;
 /// How long a disconnected session stays parked in memory for a reload.
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 /// Cap on parked sessions (each owns a series + account).
@@ -802,6 +805,44 @@ enum DiaryDelta {
     Full,
 }
 
+/// Money shown to two decimals must not travel as a 17-digit float tail.
+/// Prices and quantities keep their precision; only cash amounts are rounded.
+fn round_cents(value: f64) -> f64 {
+    if value.is_finite() {
+        (value * 100.0).round() / 100.0
+    } else {
+        value
+    }
+}
+
+/// The value a patch would carry for one dynamic field. Full snapshots stay
+/// exact; repeated mark-price patches use cents for cash so a 17-digit float
+/// tail does not dominate every frame.
+fn patch_value(key: &str, value: &Value) -> Value {
+    match key {
+        "equity" => value
+            .as_f64()
+            .map(|amount| json!(round_cents(amount)))
+            .unwrap_or_else(|| value.clone()),
+        "positions" => {
+            let mut positions = value.clone();
+            if let Some(items) = positions.as_array_mut() {
+                for item in items {
+                    if let Some(position) = item.as_object_mut() {
+                        if let Some(unrealized) =
+                            position.get("unrealized").and_then(Value::as_f64)
+                        {
+                            position.insert("unrealized".into(), json!(round_cents(unrealized)));
+                        }
+                    }
+                }
+            }
+            positions
+        }
+        _ => value.clone(),
+    }
+}
+
 fn diary_delta(prev: &Value, next: &Value) -> DiaryDelta {
     if prev == next {
         return DiaryDelta::Unchanged;
@@ -820,16 +861,29 @@ fn diary_delta(prev: &Value, next: &Value) -> DiaryDelta {
                 }
                 let mut changed = false;
                 for key in ["positions", "stats", "equity"] {
-                    if a.get(key) != b.get(key) {
-                        if let Some(value) = b.get(key) {
-                            patch.insert(key.into(), value.clone());
-                            changed = true;
-                        }
+                    if a.get(key) == b.get(key) {
+                        continue;
                     }
+                    let Some(next_value) = b.get(key) else {
+                        continue;
+                    };
+                    let next_value = patch_value(key, next_value);
+                    // A sub-cent mark move rounds to the same cents the viewer
+                    // already has: skip the frame entirely instead of sending
+                    // an update that changes nothing on screen.
+                    if a.get(key).is_some_and(|prev_value| {
+                        patch_value(key, prev_value) == next_value
+                    }) {
+                        continue;
+                    }
+                    patch.insert(key.into(), next_value);
+                    changed = true;
                 }
                 if changed {
                     return DiaryDelta::Patch(Value::Object(patch));
                 }
+                // Only sub-cent noise moved: the viewer's cents are identical.
+                return DiaryDelta::Unchanged;
             }
         }
     }
@@ -1269,8 +1323,8 @@ impl Engine {
         }
     }
 
-    /// Push dirty diaries at most 4×/s per nick. Called after every job and
-    /// timer wake-up, so a change under the throttle window is not lost.
+    /// Push dirty diaries at most once per [`DIARY_PUSH_MS`]. Called after
+    /// every job and timer wake-up, so a change under the throttle is not lost.
     fn flush_diary_if_due(&mut self) {
         if self.diary_dirty.is_empty() {
             return;
@@ -1290,7 +1344,9 @@ impl Engine {
             .filter(|nick| {
                 self.diary_last_push
                     .get(*nick)
-                    .map_or(true, |at| now.duration_since(*at) >= Duration::from_millis(250))
+                    .map_or(true, |at| {
+                        now.duration_since(*at) >= Duration::from_millis(DIARY_PUSH_MS)
+                    })
             })
             .cloned()
             .collect();
@@ -6718,6 +6774,50 @@ mod tests {
         assert_eq!(value["type"], "diary");
         assert_eq!(value["nick"], "Стрим");
         assert_eq!(value["trades"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn diary_cash_is_rounded_to_cents() {
+        assert_eq!(round_cents(0.554_999_999_999_977_3), 0.55);
+        assert_eq!(round_cents(2.054_999_999_999_977_5), 2.05);
+        assert_eq!(round_cents(-0.474_999_999_999_9), -0.47);
+        assert_eq!(round_cents(1_000.0), 1_000.0);
+        assert!(round_cents(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn diary_patch_rounds_cash_and_skips_subcent_noise() {
+        let base = json!({
+            "type": "diary",
+            "nick": "A",
+            "trades": [],
+            "positions": [{
+                "symbol": "BTC/USDT", "mark_price": 100.0, "unrealized": 0.554,
+            }],
+            "stats": {"total_trades": 0},
+            "equity": 1000.554,
+            "drawings": [],
+        });
+        // Same visible cents, only the float tail moved.
+        let mut subcent = base.clone();
+        subcent["equity"] = json!(1000.5549);
+        assert!(matches!(
+            diary_delta(&base, &subcent),
+            DiaryDelta::Unchanged
+        ));
+
+        let mut moved = base.clone();
+        moved["positions"][0]["mark_price"] = json!(100.123456789);
+        moved["positions"][0]["unrealized"] = json!(0.556_123_456_789);
+        moved["equity"] = json!(1000.556_123_456_789);
+        match diary_delta(&base, &moved) {
+            DiaryDelta::Patch(patch) => {
+                assert_eq!(patch["positions"][0]["unrealized"], 0.56);
+                assert_eq!(patch["equity"], 1000.56);
+                assert_eq!(patch["positions"][0]["mark_price"], 100.123456789);
+            }
+            _ => panic!("expected a rounded patch"),
+        }
     }
 
     #[test]
