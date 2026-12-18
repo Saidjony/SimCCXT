@@ -563,11 +563,23 @@ fn command(command: &Value) -> Result<(), String> {
             }
             "cancel_order" => {
                 let order_id = command["order_id"].as_str().unwrap_or_default();
-                let symbol = command["symbol"].as_str().unwrap_or(&engine.symbol);
+                let symbol = command["symbol"]
+                    .as_str()
+                    .unwrap_or(&engine.symbol)
+                    .to_string();
                 engine
                     .exchange
-                    .cancel_order(order_id, symbol)
+                    .cancel_order(order_id, &symbol)
                     .map_err(|error| error.to_string())?;
+                // A cancelled entry must not arm its planned stop/target if a
+                // later order happens to reuse its id, and a cancelled
+                // protection must not keep receiving sibling cancellations.
+                engine
+                    .pending_protections
+                    .retain(|pending| pending.entry_order_id.as_str() != order_id);
+                engine
+                    .active_protections
+                    .retain(|active| active.order_id.as_str() != order_id);
             }
             "close_position" => {
                 // Own the string: `engine` is borrowed mutably further down
@@ -1982,5 +1994,67 @@ mod tests {
             "orders survived the manual close: {:?}",
             closed["snapshot"]["account"]["open"]
         );
+    }
+
+    #[test]
+    fn canceling_a_limit_entry_removes_it_from_open_orders_and_never_fills() {
+        let init = json!({
+            "type": "init",
+            "symbol": "BTC/USDT",
+            "timeframe": "1m",
+            "start_ms": 0,
+            "step_ms": 60_000,
+            "market_kind": "linear",
+            "candles": [
+                [60_000, 100.0, 101.0, 99.0, 100.0, 10.0],
+                [120_000, 100.0, 101.0, 90.0, 92.0, 10.0]
+            ]
+        });
+        process_message(&serde_json::to_vec(&init).unwrap());
+        process_message(br#"{"type":"step","steps":1}"#);
+
+        let order = json!({
+            "type": "place_order",
+            "symbol": "BTC/USDT",
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": 1.0,
+            "price": 95.0,
+            "stop_loss_price": 80.0,
+            "tp_price": 130.0
+        });
+        let placed: Value =
+            serde_json::from_slice(&process_message(&serde_json::to_vec(&order).unwrap())).unwrap();
+        assert_eq!(placed["ok"], true, "{placed}");
+        let open = placed["snapshot"]["account"]["open"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "the limit entry should rest: {open:?}");
+        let order_id = open[0]["id"].as_str().unwrap();
+
+        let cancel = json!({
+            "type": "cancel_order",
+            "symbol": "BTC/USDT",
+            "order_id": order_id
+        });
+        let canceled: Value =
+            serde_json::from_slice(&process_message(&serde_json::to_vec(&cancel).unwrap())).unwrap();
+        assert_eq!(canceled["ok"], true, "{canceled}");
+        assert!(
+            canceled["snapshot"]["account"]["open"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "cancelled order is still resting: {canceled}"
+        );
+
+        let step: Value =
+            serde_json::from_slice(&process_message(br#"{"type":"step","steps":1}"#)).unwrap();
+        assert!(
+            step["snapshot"]["account"]["positions"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "cancelled limit opened a position: {step}"
+        );
+        assert!(step["snapshot"]["fills"].as_array().unwrap().is_empty());
     }
 }

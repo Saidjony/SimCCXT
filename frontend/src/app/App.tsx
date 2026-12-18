@@ -59,16 +59,15 @@ export function useBackgroundPreload(): void {
  * original tab), anything else is the terminal. The preload hook lives in
  * `Terminal` so hooks are never called conditionally here.
  *
- * Own diary navigation is in place (see `app/route.ts`): the terminal unmounts
- * but the page-level socket and the replay worker survive, so going back does
- * not reload the document or re-read the candle cache.
+ * The diary link opens `?trader` in a separate tab (see `app/route.ts`), so
+ * the terminal tab keeps its page-level socket and replay worker alive while
+ * the diary tab opens no trading session of its own.
  */
 export function App(): JSX.Element {
   // Replay hotkeys belong to the page, not to the chart component: they keep
   // working when the terminal is scrolled, when a sidebar button has focus and
-  // when a read-only page is open. They are disabled while a diary is shown:
-  // the worker may still exist (in-place navigation) and must not be stepped
-  // behind the review page.
+  // when a read-only page is open. The diary tab has no worker, but disabling
+  // them on the diary keeps the intent explicit.
   const trader = useTraderRoute();
   useGlobalReplayHotkeys(trader === null);
   if (trader) return <TraderDiary nick={trader} />;

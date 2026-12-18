@@ -36,8 +36,8 @@ export interface DiaryMarker {
   /** Bar timestamp in ms (already snapped to a candle by the caller). */
   time_ms: number;
   side: "long" | "short";
-  /** "entry" marks the fill that opened the lot, "exit" the closing fill. */
-  kind: "entry" | "exit";
+  /** "entry" opens the lot, "exit" closes it, "mark" is the live price of an open lot. */
+  kind: "entry" | "exit" | "mark";
   price: number;
   /** Label shown next to the arrow, e.g. "ВХОД 0.5 · 64120.00". */
   text: string;
@@ -188,10 +188,23 @@ export function tradeRef(
  * Open positions get an "entry" marker too, so the still-held lot is
  * visible on the chart.
  */
+function positionMarkTime(p: DiaryPosition, nowMs?: number): number | null {
+  const candidate =
+    p.mark_time_ms !== undefined && Number.isFinite(p.mark_time_ms)
+      ? p.mark_time_ms
+      : nowMs;
+  return candidate !== undefined &&
+    Number.isFinite(candidate) &&
+    candidate > p.entry_time_ms
+    ? candidate
+    : null;
+}
+
 export function diaryMarkers(
   trades: DiaryTrade[],
   positions: DiaryPosition[],
   symbol: string,
+  nowMs?: number,
 ): DiaryMarker[] {
   const out: DiaryMarker[] = [];
   for (const t of trades) {
@@ -216,16 +229,37 @@ export function diaryMarkers(
   }
   for (const p of positions) {
     if (p.symbol !== symbol) continue;
+    const ref = `pos-${p.symbol}`;
     out.push({
       time_ms: p.entry_time_ms,
       side: p.side,
       kind: "entry",
       price: p.entry_price,
       text: `ВХОД ${p.side === "long" ? "LONG" : "SHORT"} ${fmtPrice(p.entry_price)} · ${fmtChartTime(p.entry_time_ms)}`,
-      ref: `pos-${p.symbol}`,
+      ref,
     });
+    // An open lot has no exit fill yet, but the chart still needs to show how
+    // far price has travelled since entry. Put the live mark at the replay
+    // clock's current bar so fit-to-content covers entry → now.
+    const markTime = positionMarkTime(p, nowMs);
+    if (
+      markTime !== null &&
+      Number.isFinite(p.mark_price) &&
+      p.mark_price > 0
+    ) {
+      out.push({
+        time_ms: markTime,
+        side: p.side,
+        kind: "mark",
+        price: p.mark_price,
+        text: `МАРК ${fmtPrice(p.mark_price)} · ${fmtPnl(p.unrealized)}`,
+        ref,
+      });
+    }
   }
-  out.sort((a, b) => a.time_ms - b.time_ms || (a.kind === b.kind ? 0 : a.kind === "entry" ? -1 : 1));
+  const rank = (kind: DiaryMarker["kind"]): number =>
+    kind === "entry" ? 0 : kind === "mark" ? 1 : 2;
+  out.sort((a, b) => a.time_ms - b.time_ms || rank(a.kind) - rank(b.kind));
   return out;
 }
 
@@ -243,12 +277,16 @@ export function markersOutsideCandles(
   positions: DiaryPosition[],
   symbol: string,
   candles: ReadonlyArray<readonly number[]>,
+  nowMs?: number,
 ): { outside: number; total: number; from: number; to: number } | null {
   const times = candles.map((c) => c[0]);
   if (times.length === 0) return null;
   const from = times[0];
   const to = times[times.length - 1];
-  const marks = diaryMarkers(trades, positions, symbol);
+  // The live mark sits just past the last closed bar (up to one timeframe),
+  // so it is drawn on the nearest bar and is not an out-of-window mistake.
+  const marks = diaryMarkers(trades, positions, symbol, nowMs)
+    .filter((m) => m.kind !== "mark");
   if (marks.length === 0) return null;
   const outside = marks.filter((m) => m.time_ms < from || m.time_ms > to).length;
   return outside > 0 ? { outside, total: marks.length, from, to } : null;
@@ -313,6 +351,7 @@ export function chartRange(
   positions: DiaryPosition[],
   symbol: string,
   sessionRange?: { start_ms?: number; end_ms?: number } | null,
+  nowMs?: number,
 ): { start_ms: number; end_ms: number } | null {
   const times: number[] = [];
   for (const t of trades) {
@@ -322,6 +361,8 @@ export function chartRange(
   for (const p of positions) {
     if (p.symbol !== symbol) continue;
     times.push(p.entry_time_ms);
+    const markTime = positionMarkTime(p, nowMs);
+    if (markTime !== null) times.push(markTime);
   }
   const real = times.filter((t) => Number.isFinite(t) && t > 0);
   if (sessionRange && sessionRange.start_ms && sessionRange.end_ms) {
@@ -364,6 +405,7 @@ export function chartWindows(
   symbol: string,
   padMs = 3_600_000,
   maxWindows = 8,
+  nowMs?: number,
 ): ChartWindow[] {
   const spans: ChartWindow[] = [];
   const add = (lo: number, hi: number): void => {
@@ -377,7 +419,20 @@ export function chartWindows(
   }
   for (const p of positions) {
     if (p.symbol !== symbol) continue;
-    add(p.entry_time_ms, p.entry_time_ms);
+    // The trade is still open: include bars from entry through the current
+    // replay time, otherwise the chart ends an hour after entry and the live
+    // move (and the mark marker) sits outside the loaded window. An explicit
+    // caller-supplied clock wins so the candle loader can quantize it without
+    // changing the request every second.
+    const markTime =
+      nowMs !== undefined && Number.isFinite(nowMs) && nowMs > p.entry_time_ms
+        ? nowMs
+        : p.mark_time_ms;
+    const end =
+      markTime !== undefined && Number.isFinite(markTime) && markTime > p.entry_time_ms
+        ? markTime
+        : p.entry_time_ms;
+    add(p.entry_time_ms, end);
   }
   if (spans.length === 0) return [];
   spans.sort((a, b) => a.start_ms - b.start_ms);

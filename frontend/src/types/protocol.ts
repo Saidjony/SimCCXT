@@ -152,6 +152,8 @@ export interface DiaryPosition {
   entry_price: number;
   entry_time_ms: number;
   mark_price: number;
+  /** When `mark_price` was observed (replay clock, epoch ms; optional for older servers). */
+  mark_time_ms?: number;
   unrealized: number;
 }
 
@@ -188,6 +190,8 @@ export interface DiaryData {
   timeframe?: string;
   exchange?: string;
   range?: ReplayWindow;
+  /** Replay clock of the trader when open positions are marked (optional). */
+  now_ms?: number;
   /** Visual context the trader published (see ClientMessage 'diary_meta'). */
   drawings?: Array<Record<string, unknown>>;
   criteria?: Record<string, string[]>;

@@ -1,12 +1,22 @@
 import { useState } from "react";
 import { nextRequestId, sendSim } from "../websocket/useSimSocket";
 import { store, useSim } from "../state/store";
-import type { ClientMessage } from "../types/protocol";
+import type { ClientMessage, OrderLine } from "../types/protocol";
 import { calcQty, riskAtStop } from "../chart/overlays";
 
 function num(v: string): number | null {
   const n = Number(v);
   return v.trim() !== "" && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function fmtOrderPrice(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(6);
+}
+
+function fmtOrderQty(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return v.toPrecision(6).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$|\.$/, "");
 }
 
 type EntryKind = "market" | "limit" | "stop";
@@ -15,6 +25,18 @@ const KIND_LABEL: Record<EntryKind, string> = {
   market: "Рынок",
   limit: "Лимит",
   stop: "Стоп",
+};
+
+const ORDER_TYPE_LABEL: Record<string, string> = {
+  limit: "Лимит",
+  stop: "Стоп",
+  stop_limit: "Стоп-лимит",
+  take_profit: "Тейк-профит",
+  take_profit_limit: "Тейк-профит лимит",
+  trailing_stop: "Трейлинг-стоп",
+  post_only: "Лимит",
+  ioc: "IOC",
+  fok: "FOK",
 };
 
 /**
@@ -33,12 +55,24 @@ export function OrderPanel(): JSX.Element {
   const inChallenge = useSim((s) => s.inChallenge);
   const base = symbol.split("/")[0] ?? "";
   const positions = useSim((s) => s.account?.positions ?? []);
+  const allOpenOrders = useSim((s) => s.account?.open ?? []);
+  const openOrders = allOpenOrders.filter(
+    (order) => order.symbol === symbol && order.status === "open",
+  );
   const openPos = positions.find((p) => p.symbol === symbol && p.qty > 0);
   const openQty = openPos ? openPos.qty : 0;
   const openSide = openPos && openPos.side === "short" ? "SHORT" : openPos ? "LONG" : "";
   const closeMarket = (): void => {
     if (!openPos) return;
     sendSim({ type: "close_position", symbol, quantity: null, request_id: nextRequestId() });
+  };
+  const cancelOrder = (order: OrderLine): void => {
+    sendSim({
+      type: "cancel_order",
+      order_id: order.id,
+      symbol: order.symbol,
+      request_id: nextRequestId(),
+    });
   };
 
   const [kind, setKind] = useState<EntryKind>("market");
@@ -213,6 +247,42 @@ export function OrderPanel(): JSX.Element {
         >
           ✕ закрыть {openSide} {openQty} {base} по рынку
         </button>
+      )}
+      {openOrders.length > 0 && (
+        <div className="open-orders">
+          <div className="lbl open-orders-title">Открытые заявки ({openOrders.length})</div>
+          {openOrders.map((order) => {
+            const price = order.triggerPrice ?? order.price;
+            const qty = order.remaining > 0 ? order.remaining : order.amount;
+            const kind = ORDER_TYPE_LABEL[order.type] ?? order.type;
+            return (
+              <div className="open-order" key={order.id}>
+                <span className={"open-order-side " + (order.side === "buy" ? "pos" : "neg")}>
+                  {order.side === "buy" ? "BUY" : "SELL"}
+                </span>
+                <span className="open-order-kind">
+                  {kind}
+                  {order.reduceOnly ? " · reduce-only" : ""}
+                </span>
+                <span className="open-order-price" title="Цена или триггер заявки">
+                  {fmtOrderPrice(price)}
+                </span>
+                <span className="open-order-qty" title="Остаток объёма заявки">
+                  {fmtOrderQty(qty)} {base}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm b-dim open-order-cancel"
+                  title={`Отменить заявку ${order.id}`}
+                  aria-label={`Отменить заявку ${kind} ${order.side} ${fmtOrderPrice(price)}`}
+                  onClick={() => cancelOrder(order)}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
       )}
       <div className="status">{inChallenge ? `${preview} · риск за раунд зафиксирован` : preview}</div>
       {error && <div className="err">{error}</div>}

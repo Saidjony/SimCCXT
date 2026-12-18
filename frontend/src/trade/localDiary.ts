@@ -15,7 +15,7 @@ import type {
   DiaryTrade,
   FillLine,
 } from "../types/protocol";
-import { getState } from "../state/store";
+import { getState, loadLiveMarks } from "../state/store";
 import type { TradeProtection } from "../state/store";
 import {
   currentEngineId,
@@ -124,9 +124,23 @@ export function buildLocalDiary(nick: string): DiaryData | null {
   if (!state.nick || state.nick !== nick) return null;
   const protections = protectionLookup(state.entryProtections);
   const reasons = exitReasonLookup(localDiaryMetadata().exitReasons);
+  // A diary opened in a second tab has no live account/clock of its own;
+  // the terminal keeps the last seen marks/clock in localStorage for it.
+  const persisted = loadLiveMarks();
+  const nowMs =
+    state.replay.now_ms > 0
+      ? state.replay.now_ms
+      : state.account && Number.isFinite(state.account.time) && state.account.time > 0
+        ? state.account.time
+        : persisted.time;
   const markPrices = new Map<string, number>();
   for (const position of state.account?.positions ?? []) {
     if (position.markPrice > 0) markPrices.set(position.symbol, position.markPrice);
+  }
+  for (const [symbol, price] of Object.entries(persisted.prices)) {
+    if (!((markPrices.get(symbol) ?? 0) > 0) && price > 0) {
+      markPrices.set(symbol, price);
+    }
   }
 
   // One group per engine instance: order ids restart at 1 on every page load,
@@ -159,6 +173,12 @@ export function buildLocalDiary(nick: string): DiaryData | null {
   }
   trades.sort((a, b) =>
     a.exit_time_ms - b.exit_time_ms || a.entry_time_ms - b.entry_time_ms);
+  if (nowMs > 0) {
+    positions = positions.map((position) => ({
+      ...position,
+      mark_time_ms: nowMs,
+    }));
+  }
 
   const unrealized = positions.reduce((sum, position) => sum + position.unrealized, 0);
   const totalPnl = trades.reduce((sum, trade) => sum + trade.pnl, 0);
@@ -187,6 +207,7 @@ export function buildLocalDiary(nick: string): DiaryData | null {
     timeframe: state.timeframe,
     exchange: state.exchange,
     range: state.replayWindow,
+    ...(nowMs > 0 ? { now_ms: nowMs } : {}),
     drawings,
     criteria: state.chartCriteria,
   };

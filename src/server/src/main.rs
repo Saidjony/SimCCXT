@@ -850,7 +850,7 @@ fn diary_delta(prev: &Value, next: &Value) -> DiaryDelta {
     if let (Some(a), Some(b)) = (prev.as_object(), next.as_object()) {
         if a.len() == b.len() {
             let structural_same = a.iter().all(|(key, value)| {
-                matches!(key.as_str(), "positions" | "stats" | "equity")
+                matches!(key.as_str(), "positions" | "stats" | "equity" | "now_ms")
                     || b.get(key).is_some_and(|other| other == value)
             });
             if structural_same {
@@ -860,7 +860,7 @@ fn diary_delta(prev: &Value, next: &Value) -> DiaryDelta {
                     patch.insert("nick".into(), nick.clone());
                 }
                 let mut changed = false;
-                for key in ["positions", "stats", "equity"] {
+                for key in ["positions", "stats", "equity", "now_ms"] {
                     if a.get(key) == b.get(key) {
                         continue;
                     }
@@ -2402,6 +2402,12 @@ impl Engine {
                 .unwrap_or_else(|| s.ex.account_snapshot());
             let account_realized = snap["pnl"]["realized"].as_f64().unwrap_or(0.0);
             let account_equity = snap["equity"].as_f64().unwrap_or(0.0);
+            // The mirrored account carries the browser engine's replay clock
+            // in `time`; fall back to the server clock for older mirrors.
+            let now_ms = snap["time"]
+                .as_i64()
+                .filter(|time| *time > 0)
+                .unwrap_or_else(|| s.ex.now_ms());
 
             // Mark prices from open positions (for unrealized PnL).
             let mut mark_prices = HashMap::new();
@@ -2451,6 +2457,7 @@ impl Engine {
                     positions = group_positions;
                 }
             }
+            let has_positions = !positions.is_empty();
             let mut paired: Vec<(String, diary::Trade)> =
                 trade_engine.into_iter().zip(trades).collect();
             paired.sort_by_key(|(_, t)| (t.exit_time_ms, t.entry_time_ms));
@@ -2565,6 +2572,7 @@ impl Engine {
                         "entry_price": p.entry_price,
                         "entry_time_ms": p.entry_time_ms,
                         "mark_price": p.mark_price,
+                        "mark_time_ms": now_ms,
                         "unrealized": p.unrealized,
                     })
                 }).collect::<Vec<_>>(),
@@ -2621,6 +2629,12 @@ impl Engine {
                     "end_ms": s.range_end_ms,
                 },
             });
+            if has_positions {
+                // Only an open position needs the live clock for its mark
+                // marker/chart window; keeping it off flat snapshots avoids a
+                // 1 Hz patch stream for idle traders.
+                result["now_ms"] = json!(now_ms);
+            }
         }
         result
     }
@@ -6826,22 +6840,27 @@ mod tests {
             "type": "diary",
             "nick": "A",
             "trades": [{"symbol": "BTC/USDT", "pnl": 1.0}],
-            "positions": [{"symbol": "BTC/USDT", "mark_price": 100.0}],
+            "positions": [{"symbol": "BTC/USDT", "mark_price": 100.0, "mark_time_ms": 600_000}],
             "stats": {"total_trades": 1},
             "equity": 1000.0,
+            "now_ms": 600_000,
             "drawings": [],
         });
         assert!(matches!(diary_delta(&prev, &prev), DiaryDelta::Unchanged));
 
         let mut moved = prev.clone();
         moved["positions"][0]["mark_price"] = json!(101.5);
+        moved["positions"][0]["mark_time_ms"] = json!(660_000);
         moved["equity"] = json!(1001.5);
+        moved["now_ms"] = json!(660_000);
         match diary_delta(&prev, &moved) {
             DiaryDelta::Patch(patch) => {
                 assert_eq!(patch["type"], "diary_patch");
                 assert_eq!(patch["nick"], "A");
                 assert_eq!(patch["positions"][0]["mark_price"], 101.5);
+                assert_eq!(patch["positions"][0]["mark_time_ms"], 660_000);
                 assert_eq!(patch["equity"], 1001.5);
+                assert_eq!(patch["now_ms"], 660_000);
                 assert!(patch.get("trades").is_none());
                 assert!(patch.get("drawings").is_none());
             }

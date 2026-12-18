@@ -47,7 +47,6 @@ import {
   timeStats,
   tradeRef,
 } from "../trade/diary";
-import { isInAppDiary } from "../app/route";
 import { drawingPadding, invertTime, priceAxisFormat, snapTime } from "../chart/overlays";
 import { levelPrices, levelsNear, clampToCandleBand } from "../chart/drawingGeom";
 import { DrawingEngine } from "../chart/primitives/engine";
@@ -69,7 +68,6 @@ import {
 import { buildReview } from "../trade/review";
 import { drainSseEvents } from "../trade/sse";
 import { buildLocalDiary } from "../trade/localDiary";
-import { pauseLocalEngine } from "../replay/localEngine";
 import { aggregateCandles } from "../market/aggregate";
 import { loadBaseBars } from "../market/provider";
 import { resolveExchange } from "../market/exchanges";
@@ -105,19 +103,11 @@ interface SortState {
  * Return to the terminal without ever creating a second live socket for the
  * same session token.
  *
- * - Opened in this tab (the "Мои сделки" link): the diary was pushed onto
- *   history in place, so `history.back()` triggers `popstate` and switches the
- *   view without a page load (the socket never closed).
- * - Opened in its own tab (challenge board): close it, so the terminal in the
- *   original tab keeps its socket and its stats.
+ * - Opened in its own tab ("Мои сделки", challenge board): go back or close
+ *   it, so the terminal in the original tab keeps its session.
  * - Standalone deep link: fall back to the plain "/" navigation.
  */
 function backToTerminal(event: MouseEvent<HTMLAnchorElement>): void {
-  if (isInAppDiary()) {
-    event.preventDefault();
-    window.history.back();
-    return;
-  }
   if (window.history.length > 1) {
     event.preventDefault();
     window.history.back();
@@ -332,14 +322,6 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nick, storage]);
 
-  // The replay worker survives in-place navigation. Stop it while the review
-  // page is open: a running clock would keep producing fills behind a ledger
-  // snapshot that no longer matches them. Opening the diary is a review, and
-  // coming back leaves the replay paused — the same state a page load gives.
-  useEffect(() => {
-    if (initialLocal) pauseLocalEngine();
-  }, [initialLocal]);
-
   // A diary is a local view: do not keep warming watchlist coins in the
   // background. The terminal restarts the warm-up (debounced, cache-aware) on
   // the way back.
@@ -350,6 +332,26 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
 
   const trades: DiaryTrade[] = diary?.trades ?? [];
   const positions: DiaryPosition[] = diary?.positions ?? [];
+  // Clock of the replay when open positions are marked. The local diary keeps
+  // it in `now_ms`/`mark_time_ms`; a remote diary receives it in snapshots and
+  // `diary_patch` frames.
+  const nowMs = useMemo(() => {
+    if (!diary) return undefined;
+    if (typeof diary.now_ms === "number" && Number.isFinite(diary.now_ms) && diary.now_ms > 0) {
+      return diary.now_ms;
+    }
+    let latest = 0;
+    for (const p of positions) {
+      if (
+        typeof p.mark_time_ms === "number" &&
+        Number.isFinite(p.mark_time_ms) &&
+        p.mark_time_ms > latest
+      ) {
+        latest = p.mark_time_ms;
+      }
+    }
+    return latest > 0 ? latest : undefined;
+  }, [diary, positions]);
   const tradeSymbols = useMemo(() => (diary ? diarySymbols(diary) : []), [diary]);
   const drawnSymbols = useMemo(() => (diary ? drawingSymbols(diary.drawings) : []), [diary]);
   // Include coins that only carry drawings: a trader can mark levels before
@@ -468,9 +470,22 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     return prices;
   }, [selectedTrade]);
 
+  // An open position has no exit box, so include its live mark price in the
+  // price scale; a sharp move must not push the mark outside the visible axis.
+  const openMarks = useMemo(
+    () =>
+      positions
+        .filter((p) => p.symbol === activeSymbol && Number.isFinite(p.mark_price) && p.mark_price > 0)
+        .map((p) => p.mark_price),
+    [positions, activeSymbol],
+  );
+
   const chartPrices = useMemo(
-    () => (overview ? axisPrices : [...axisPrices, ...boxPrices]),
-    [overview, axisPrices, boxPrices],
+    () =>
+      overview
+        ? [...axisPrices, ...openMarks]
+        : [...axisPrices, ...boxPrices, ...openMarks],
+    [overview, axisPrices, boxPrices, openMarks],
   );
 
   const sortedTrades = useMemo(() => {
@@ -561,6 +576,13 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
           patch.stats = data.stats as DiaryData["stats"];
         }
         if (typeof data.equity === "number") patch.equity = data.equity;
+        if (
+          typeof data.now_ms === "number" &&
+          Number.isFinite(data.now_ms) &&
+          data.now_ms > 0
+        ) {
+          patch.now_ms = data.now_ms;
+        }
         setDiary((prev) => (prev && prev.nick === nick ? { ...prev, ...patch } : prev));
       }
     };
@@ -637,6 +659,16 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     };
   }, [nick]);
 
+  // Quantize the live clock to the chart timeframe before it reaches the
+  // candle loader. Using raw `now_ms` would change the request URL every
+  // second; the bucket changes only when a new bar can exist.
+  const chartNowMs = useMemo(() => {
+    if (!diary || nowMs === undefined) return undefined;
+    const timeframe = diaryChartTimeframe(diary.timeframe, overview);
+    const tfMs = TIMEFRAME_MS[timeframe] ?? 300_000;
+    return Math.ceil(nowMs / tfMs) * tfMs;
+  }, [diary, nowMs, overview]);
+
   // Candles around the trades of the active symbol — not the whole replay
   // window. The chart only has to explain what the trader did. The overview
   // button deliberately loads the whole session window instead.
@@ -653,8 +685,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
     const tfMs = TIMEFRAME_MS[timeframe] ?? 300_000;
     // ~12 bars of context on each side, at least an hour, at most a week.
     const pad = Math.min(Math.max(3_600_000, tfMs * 12), 7 * 86_400_000);
-    return chartWindows(trades, positions, activeSymbol, pad);
-  }, [diary, trades, positions, activeSymbol, overview]);
+    return chartWindows(trades, positions, activeSymbol, pad, 8, chartNowMs);
+  }, [diary, trades, positions, activeSymbol, overview, chartNowMs]);
 
   // Stable identity of what the candle loader needs. A realtime diary update
   // replaces `diary`, `trades` and `positions` every second; keying the loader
@@ -700,8 +732,8 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
   // tail). Markers outside it cannot be drawn — say which ones, rather than
   // leaving the trader looking at a chart that looks like they never traded.
   const offscreen = useMemo(
-    () => markersOutsideCandles(trades, positions, activeSymbol, candles),
-    [trades, positions, activeSymbol, candles],
+    () => markersOutsideCandles(trades, positions, activeSymbol, candles, nowMs),
+    [trades, positions, activeSymbol, candles, nowMs],
   );
   const offscreenNote = offscreen
     ? `Часть входов и выходов (${offscreen.outside} из ${offscreen.total}) лежит вне загруженных свечей — ` +
@@ -1094,6 +1126,7 @@ export function TraderDiary({ nick }: { nick: string }): JSX.Element {
             trades={trades}
             positions={positions}
             symbol={activeSymbol}
+            nowMs={nowMs}
             candles={candles}
             drawings={shownDrawings}
             nearPrices={chartPrices}
@@ -1435,6 +1468,7 @@ function DiaryChart({
   trades,
   positions,
   symbol,
+  nowMs,
   candles,
   drawings,
   nearPrices,
@@ -1450,6 +1484,8 @@ function DiaryChart({
   trades: DiaryTrade[];
   positions: DiaryPosition[];
   symbol: string;
+  /** Replay clock for the open-position mark marker/window. */
+  nowMs?: number;
   candles: CandleRow[];
   drawings: Drawing[];
   /** Level prices the clicked trade needs on screen (empty = none). */
@@ -1473,6 +1509,8 @@ function DiaryChart({
   const engineRef = useRef<DrawingEngine | null>(null);
   const candleTimesRef = useRef<number[]>([]);
   const nearPricesRef = useRef<number[]>([]);
+  const nearPricesKeyRef = useRef("");
+  const lastFitKeyRef = useRef("");
   /** Markers are a plugin in v5: created once, fed on every diary change. */
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const drawingsRef = useRef<Drawing[]>(drawings);
@@ -1565,20 +1603,24 @@ function DiaryChart({
     if (annotationTool === "none") downRef.current = null;
   }, [annotationTool]);
 
-  // Keep the selected trade's levels in the autoscale band without re-feeding
-  // the bars (which would reset pan/zoom on every note drag).
+  // Keep the selected trade's levels and the open position's mark in the
+  // autoscale band without re-feeding the bars (which would reset pan/zoom on
+  // every note drag).
   useEffect(() => {
     nearPricesRef.current = nearPrices;
+    const key = nearPrices.join(",");
+    if (key === nearPricesKeyRef.current) return;
+    nearPricesKeyRef.current = key;
     chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
   }, [nearPrices]);
 
-  // Bars + the selected trade's box + markers. Drawing changes deliberately do
-  // not re-run this: notes/levels are synced separately below, so dragging one
-  // never resets the chart's visible time range.
+  // Bars only. Live diary patches arrive every second while a position is
+  // open; re-feeding `setData` on each one would reset the visible time range
+  // and throw away the trader's pan/zoom. Markers/executions update in the
+  // separate effect below.
   useEffect(() => {
-    const chart = chartRef.current;
     const series = seriesRef.current;
-    if (!chart || !series) return;
+    if (!series) return;
     const times = candles.map((c) => c[0]);
     candleTimesRef.current = times;
     series.setData(
@@ -1597,6 +1639,91 @@ function DiaryChart({
     if (lastCandle) {
       series.applyOptions({ priceFormat: { type: "price", ...priceAxisFormat(lastCandle[4]) } });
     }
+  }, [candles, symbol]);
+
+  // Markers + the selected trade's box follow every diary update, but the
+  // bars are not re-fed here. Fitting happens only when the view target
+  // changes (coin, selection, overview, first bars, open-position identity),
+  // not on each live mark tick.
+  useEffect(() => {
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    if (!chart || !series) return;
+    const times = candleTimesRef.current;
+    const selected = selectedRef
+      ? trades.find((t) => tradeRef(t) === selectedRef)
+      : undefined;
+
+    // Selected trade → the terminal's red/green position box (entry→exit with
+    // the risk/reward legs). Only the selected one: one box per trade would
+    // cover the whole-coin view and hide the candles.
+    engineRef.current?.setExecution(
+      !overview && selected && times.length > 0 ? executionForTrade(selected) : null,
+    );
+
+    const markers: SeriesMarker<Time>[] = [];
+    for (const m of diaryMarkers(trades, positions, symbol, nowMs)) {
+      if (times.length === 0) break;
+      if (m.kind === "mark") {
+        // The live mark can sit on the current, not-yet-closed bar; snap it
+        // onto the nearest loaded candle instead of dropping it.
+        if (m.time_ms < times[0]) continue;
+      } else if (m.time_ms < times[0] || m.time_ms > times[times.length - 1]) {
+        continue;
+      }
+      const isSel = selectedRef === m.ref;
+      const color = selectedRef && !isSel
+        ? "#6d7686"
+        : m.kind === "entry"
+          ? m.side === "long" ? "#3d9a50" : "#d46666"
+          : "#e0af68";
+      markers.push({
+        time: Math.floor(snap(times, m.time_ms) / 1000) as UTCTimestamp,
+        position:
+          m.kind === "entry"
+            ? m.side === "long" ? "belowBar" : "aboveBar"
+            : m.kind === "mark"
+              ? m.side === "long" ? "aboveBar" : "belowBar"
+              : m.side === "long" ? "aboveBar" : "belowBar",
+        color,
+        shape:
+          m.kind === "mark"
+            ? "circle"
+            : (m.kind === "entry") === (m.side === "long")
+              ? "arrowUp"
+              : "arrowDown",
+        // Unselected markers stay short so a busy chart is still readable; the
+        // selected one spells out what happened.
+        text: isSel || !selectedRef ? m.text : "",
+      });
+    }
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
+    try {
+      markersPluginRef.current?.setMarkers(markers);
+    } catch {
+      /* timestamp outside the loaded series: skip silently */
+    }
+
+    if (times.length === 0) {
+      // New symbol/timeframe clears candles first: forget the old fit so the
+      // incoming bars fit to their own range.
+      lastFitKeyRef.current = "";
+      return;
+    }
+    const openKey = positions
+      .filter((p) => p.symbol === symbol)
+      .map((p) => `${p.side}:${p.entry_time_ms}`)
+      .join(",");
+    const fitKey = [
+      symbol,
+      overview ? "overview" : "trades",
+      selectedRef,
+      openKey,
+      trades.length,
+      "bars",
+    ].join("|");
+    if (fitKey === lastFitKeyRef.current) return;
+    lastFitKeyRef.current = fitKey;
 
     const fitTo = (lo: number, hi: number) => {
       const pad = Math.max((hi - lo) * 0.15, 1_800_000);
@@ -1610,67 +1737,20 @@ function DiaryChart({
       }
     };
 
-    // A clicked row zooms to its own trade.
-    const selected = selectedRef
-      ? trades.find((t) => tradeRef(t) === selectedRef)
-      : undefined;
-
-    if (times.length > 0) {
-      if (overview) {
-        // Whole coin: every loaded bar and every level.
-        chart.timeScale().fitContent();
-      } else if (selected) {
-        fitTo(selected.entry_time_ms, selected.exit_time_ms);
-      } else {
-        // Open on the trader's actions, not on the whole replay window: with 60
-        // days of 5m bars on screen every entry/exit collapses into one pixel and
-        // the chart looks empty. Fall back to the full series if they never
-        // traded.
-        const marks = diaryMarkers(trades, positions, symbol).map((m) => m.time_ms);
-        if (marks.length > 0) fitTo(Math.min(...marks), Math.max(...marks));
-        else chart.timeScale().fitContent();
-      }
+    if (overview) {
+      // Whole coin: every loaded bar and every level.
+      chart.timeScale().fitContent();
+    } else if (selected) {
+      fitTo(selected.entry_time_ms, selected.exit_time_ms);
+    } else {
+      // Open on the trader's actions, not on the whole replay window. An open
+      // position spans entry → live mark, so its chart shows where price went
+      // since entry instead of collapsing onto a single bar.
+      const marks = diaryMarkers(trades, positions, symbol, nowMs).map((m) => m.time_ms);
+      if (marks.length > 0) fitTo(Math.min(...marks), Math.max(...marks));
+      else chart.timeScale().fitContent();
     }
-
-    // Selected trade → the terminal's red/green position box (entry→exit with
-    // the risk/reward legs). Only the selected one: one box per trade would
-    // cover the whole-coin view and hide the candles.
-    engineRef.current?.setExecution(
-      !overview && selected && times.length > 0 ? executionForTrade(selected) : null,
-    );
-
-    const markers: SeriesMarker<Time>[] = [];
-    for (const m of diaryMarkers(trades, positions, symbol)) {
-      if (times.length === 0) break;
-      if (m.time_ms < times[0] || m.time_ms > times[times.length - 1]) continue;
-      const isSel = selectedRef === m.ref;
-      const color = selectedRef && !isSel
-        ? "#6d7686"
-        : m.kind === "entry"
-          ? m.side === "long" ? "#3d9a50" : "#d46666"
-          : "#e0af68";
-      markers.push({
-        time: Math.floor(snap(times, m.time_ms) / 1000) as UTCTimestamp,
-        position:
-          m.kind === "entry"
-            ? m.side === "long" ? "belowBar" : "aboveBar"
-            : m.side === "long" ? "aboveBar" : "belowBar",
-        color,
-        shape: (m.kind === "entry") === (m.side === "long") ? "arrowUp" : "arrowDown",
-        // Unselected markers stay short so a busy chart is still readable; the
-        // selected one spells out what happened.
-        text: isSel || !selectedRef ? m.text : "",
-      });
-    }
-    markers.sort((a, b) => Number(a.time) - Number(b.time));
-    try {
-      markersPluginRef.current?.setMarkers(markers);
-    } catch {
-      /* timestamp outside the loaded series: skip silently */
-    }
-
-    // A selected row zooms to that trade (set above, before the markers).
-  }, [candles, trades, positions, symbol, selectedRef, overview]);
+  }, [candles, trades, positions, symbol, selectedRef, overview, nowMs]);
 
   // Drawing primitives (published levels + annotations) follow their own
   // effect: a drag must not re-run the bar/range effect above.

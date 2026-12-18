@@ -146,6 +146,21 @@ body {
 .btn-sm { padding: 3px 10px; font-size: 12px; }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .close-market-btn { display: block; width: 100%; margin-top: 6px; font-weight: 600; letter-spacing: 0.2px; }
+/* Resting limit/trigger orders and armed protections of the active coin. */
+.open-orders { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 7px; }
+.open-orders-title { margin-bottom: 5px; }
+.open-order {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  align-items: center; gap: 6px;
+  padding: 4px 0; font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.open-order + .open-order { border-top: 1px dashed rgba(34, 44, 59, 0.75); }
+.open-order-side { font-weight: 700; }
+.open-order-kind { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.open-order-price { font-weight: 600; white-space: nowrap; }
+.open-order-qty { color: var(--muted); white-space: nowrap; }
+.open-order-cancel { padding: 2px 7px; line-height: 1; font-size: 14px; }
 /* Diary: how each trade ended, next to the numbers. */
 .exit-kind { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .exit-kind.stop { color: var(--red); }

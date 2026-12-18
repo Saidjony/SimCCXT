@@ -21,10 +21,8 @@ function isTextEntry(target: EventTarget | null): boolean {
  * toolbar button must not swallow Space/arrows.
  *
  * The terminal runs its replay in a Web Worker (`isLocalEngineActive`); on a
- * read-only page there is no engine, so every key is left to the browser.
- * `enabled` is false while the diary is open: in-place navigation keeps the
- * worker alive, but stepping or pausing the replay from behind the review page
- * would change the ledger the page is showing.
+ * read-only diary tab there is no engine, so every key is left to the browser.
+ * `enabled` is false on the diary route as an explicit guard.
  */
 export function useGlobalReplayHotkeys(enabled = true): void {
   useEffect(() => {

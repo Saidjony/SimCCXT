@@ -10,9 +10,7 @@ import { OrderPanel } from "../components/OrderPanel";
 import type { ExchangeId } from "../types/protocol";
 import { EXCHANGE_IDS, formatMoney } from "../types/protocol";
 import { subscribeSim, sendSim, warmMarketData, getConnection } from "../websocket/connection";
-import { store } from "../state/store";
-import { pauseLocalEngine } from "../replay/localEngine";
-import { navigateToDiary } from "./route";
+import { flushLiveMarks, store } from "../state/store";
 
 /** Connection + data-age badge: "connected · data 2s ago" vs "connecting…". */
 function ConnBadge(): JSX.Element {
@@ -268,24 +266,17 @@ export function TradingTerminal(): JSX.Element {
         {diaryNick && (
           <>
             <span className="nick-badge">вы: {diaryNick}</span>
-            {/* In place: the page-level socket, the replay worker and the
-                candle cache survive, so the diary opens without a document
-                load. Modified clicks still open a normal new tab. */}
+            {/* A separate tab: the diary never mounts the terminal socket, so
+                the trading session in this tab keeps its clock, worker and
+                balances. Save the last marks/clock so the new tab can mark an
+                open position immediately. */}
             <a
               className="btn b-dim"
               href={`?trader=${encodeURIComponent(diaryNick)}`}
-              title="Открыть свой дневник сделок"
-              onClick={(event) => {
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) {
-                  return;
-                }
-                event.preventDefault();
-                // Freeze the ledger before the diary snapshot is built: a
-                // worker tick between the click and the effect would add a
-                // fill the review page never shows.
-                pauseLocalEngine();
-                navigateToDiary(diaryNick);
-              }}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Открыть свой дневник сделок в новой вкладке"
+              onClick={() => flushLiveMarks()}
             >
               Мои сделки
             </a>

@@ -132,6 +132,26 @@ describe("diaryMarkers", () => {
     assert.equal(m[0].time_ms, 500);
   });
 
+  it("adds a live mark marker for an open position at the replay clock", () => {
+    const m = diaryMarkers([], [pos({ mark_time_ms: 5_000, mark_price: 107.5, unrealized: 7.5 })], "BTC/USDT", 6_000);
+    assert.equal(m.length, 2);
+    assert.equal(m[0].kind, "entry");
+    assert.equal(m[1].kind, "mark");
+    assert.equal(m[1].time_ms, 5_000);
+    assert.equal(m[1].price, 107.5);
+    assert.match(m[1].text, /МАРК 107\.50/);
+    assert.match(m[1].text, /\+7\.5/);
+  });
+
+  it("falls back to the passed clock when mark_time_ms is absent", () => {
+    const m = diaryMarkers([], [pos()], "BTC/USDT", 9_000);
+    assert.equal(m.length, 2);
+    assert.equal(m[1].kind, "mark");
+    assert.equal(m[1].time_ms, 9_000);
+    // An older clock than entry must not invent a mark in the past.
+    assert.equal(diaryMarkers([], [pos()], "BTC/USDT", 400).length, 1);
+  });
+
   it("only includes the requested symbol", () => {
     const m = diaryMarkers(
       [trade(), trade({ symbol: "ETH/USDT" })],
@@ -256,6 +276,19 @@ describe("markersOutsideCandles", () => {
       null,
     );
   });
+
+  it("does not treat the open position's live mark as an off-chart mistake", () => {
+    assert.equal(
+      markersOutsideCandles(
+        [],
+        [pos({ entry_time_ms: 50_000, mark_time_ms: 90_000, mark_price: 110 })],
+        "BTC/USDT",
+        candles(50_000, 60_000),
+        90_000,
+      ),
+      null,
+    );
+  });
 });
 
 describe("diaryChartTimeframe", () => {
@@ -314,6 +347,31 @@ describe("chartWindows", () => {
     assert.equal(w[0].end_ms, 6 * HOUR);
   });
 
+  it("extends an open position's window through the live mark time", () => {
+    const w = chartWindows(
+      [],
+      [pos({ entry_time_ms: 5 * HOUR, mark_time_ms: 9 * HOUR })],
+      "BTC/USDT",
+      HOUR,
+    );
+    assert.equal(w.length, 1);
+    assert.equal(w[0].start_ms, 4 * HOUR);
+    assert.equal(w[0].end_ms, 10 * HOUR);
+  });
+
+  it("lets the caller's clock extend the open window without waiting for mark_time_ms", () => {
+    const w = chartWindows(
+      [],
+      [pos({ entry_time_ms: 5 * HOUR, mark_time_ms: 6 * HOUR })],
+      "BTC/USDT",
+      HOUR,
+      8,
+      9 * HOUR,
+    );
+    assert.equal(w.length, 1);
+    assert.equal(w[0].end_ms, 10 * HOUR);
+  });
+
   it("caps the request count by joining the closest windows", () => {
     const trades = Array.from({ length: 12 }, (_, i) =>
       trade({ entry_time_ms: i * 100 * HOUR, exit_time_ms: i * 100 * HOUR + 60_000 }),
@@ -365,6 +423,26 @@ describe("chartRange", () => {
     );
     assert.equal(r?.start_ms, 100);
     assert.equal(r?.end_ms, 9000);
+  });
+
+  it("extends the range of an open position to its live mark time", () => {
+    const r = chartRange(
+      [],
+      [pos({ entry_time_ms: 1_000_000, mark_time_ms: 4_000_000 })],
+      "BTC/USDT",
+    );
+    assert.ok(r);
+    assert.ok(r!.start_ms < 1_000_000);
+    assert.ok(r!.end_ms > 4_000_000);
+    const withClock = chartRange(
+      [],
+      [pos({ entry_time_ms: 1_000_000 })],
+      "BTC/USDT",
+      null,
+      4_000_000,
+    );
+    assert.ok(withClock);
+    assert.ok(withClock!.end_ms > 4_000_000);
   });
 });
 

@@ -502,6 +502,95 @@ function persistFillHistory(fills: FillLine[]): void {
 }
 
 // ---------------------------------------------------------------------------
+// Last live marks and replay clock.
+//
+// "Мои сделки" now opens in a separate tab. That tab has the persisted fills
+// (so it can rebuild the open position) but no live `state.account` or
+// `state.replay.now_ms`, because it must not open a second trading session.
+// Keeping a tiny mark/clock snapshot in localStorage lets the diary mark the
+// open lot at the price/time the terminal actually saw.
+// ---------------------------------------------------------------------------
+
+export interface LiveDiaryMarks {
+  time: number;
+  prices: Record<string, number>;
+}
+
+const LIVE_MARKS_KEY = "simccxt.live-marks.v1";
+let lastLiveMarksWrite = 0;
+let lastLiveMarksShape = "";
+
+function persistLiveMarks(replay: ReplayState, account: AccountSnapshot | null, force: boolean): void {
+  const time =
+    replay.now_ms > 0
+      ? replay.now_ms
+      : account && Number.isFinite(account.time) && account.time > 0
+        ? account.time
+        : 0;
+  const prices: Record<string, number> = {};
+  for (const position of account?.positions ?? []) {
+    if (
+      position.symbol &&
+      Number.isFinite(position.markPrice) &&
+      position.markPrice > 0
+    ) {
+      prices[position.symbol] = position.markPrice;
+    }
+  }
+  if (time <= 0 && Object.keys(prices).length === 0) return;
+  const shape = Object.keys(prices).sort().join(",");
+  const now = Date.now();
+  if (!force && shape === lastLiveMarksShape && now - lastLiveMarksWrite < 1000) {
+    return;
+  }
+  lastLiveMarksShape = shape;
+  lastLiveMarksWrite = now;
+  try {
+    window.localStorage.setItem(LIVE_MARKS_KEY, JSON.stringify({ time, prices }));
+  } catch {
+    // Private mode/storage full: the same-tab diary still has live state.
+  }
+}
+
+export function loadLiveMarks(): LiveDiaryMarks {
+  try {
+    const raw = window.localStorage.getItem(LIVE_MARKS_KEY);
+    if (!raw) return { time: 0, prices: {} };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { time: 0, prices: {} };
+    }
+    const rawRecord = parsed as { time?: unknown; prices?: unknown };
+    const time =
+      typeof rawRecord.time === "number" &&
+      Number.isFinite(rawRecord.time) &&
+      rawRecord.time > 0
+        ? rawRecord.time
+        : 0;
+    const prices: Record<string, number> = {};
+    if (
+      rawRecord.prices &&
+      typeof rawRecord.prices === "object" &&
+      !Array.isArray(rawRecord.prices)
+    ) {
+      for (const [symbol, value] of Object.entries(rawRecord.prices)) {
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+          prices[symbol] = value;
+        }
+      }
+    }
+    return { time, prices };
+  } catch {
+    return { time: 0, prices: {} };
+  }
+}
+
+/** Write the current marks/clock immediately (called before opening the diary tab). */
+export function flushLiveMarks(): void {
+  persistLiveMarks(state.replay, state.account, true);
+}
+
+// ---------------------------------------------------------------------------
 // Planned stops per entry order (the engine's `entry_protections` mirror).
 // The chart draws a closed trade's risk zone from this, and it must survive a
 // reload just like the fill history does.
@@ -979,6 +1068,7 @@ export const store = {
     persistExchange(selectedExchange);
     persistSymbol(symbol);
     persistFillHistory(mergedFills);
+    persistLiveMarks(replay, account, false);
   },
   applyLocalUpdate(
     candlesDelta: CandleRow[],
@@ -1015,6 +1105,7 @@ export const store = {
       feeRates: account.fees ?? state.feeRates,
     });
     if (fillsChanged) persistFillHistory(mergedFills);
+    persistLiveMarks(replay, account, false);
   },
   /** Merge the engine's `entry_protections` (stop/take per entry order). */
   mergeEntryProtections(raw: Record<string, Record<string, unknown>>): void {
@@ -1071,9 +1162,11 @@ export const store = {
   },
   applyAccount(account: AccountSnapshot): void {
     set({ account });
+    persistLiveMarks(state.replay, account, false);
   },
   applyReplay(replay: ReplayState): void {
     set({ replay });
+    persistLiveMarks(replay, state.account, false);
   },
   /**
    * Optimistic speed change. The server echoes its own idea of the speed back,
